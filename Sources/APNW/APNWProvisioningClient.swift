@@ -1,6 +1,6 @@
 import Foundation
 import CryptoKit
-@_exported import AppAttest
+@_exported import SwiftGateway
 
 public enum APNWEnvironment: String, Sendable {
     case development, production

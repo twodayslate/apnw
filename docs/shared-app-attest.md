@@ -11,11 +11,12 @@ the private verification endpoints.
 ## Server configuration
 
 Apply the shared Worker's D1 migrations through `0003_verified_receipts.sql`
-and deploy the shared Worker before deploying APNW. The integration tests
-and Swift package use the same [`a29db8c`](https://github.com/twodayslate/app-attest/commit/a29db8c8a8a06ec63a74ac73e66a31564d7f5254)
-revision as Gateway. Use that revision or a compatible successor with atomic
-enrollment and policy revisions on build denials. Deploy both public adapters before
-requiring build extensions or adding an allowlist.
+and deploy the shared Worker before deploying APNW. The integration tests pin
+a compatible Worker implementation in `package.json`. Production calls use the
+versioned `/v1` binding API, independently of Swift package versions. Require
+atomic enrollment, retained registration on build denials, and policy revisions
+on denial responses. Deploy both public adapters before requiring build
+extensions or adding an allowlist.
 
 Use separate development and production Workers/databases. The checked-in APNW
 bindings select `app-attest-development` and `app-attest`, respectively.
@@ -99,7 +100,11 @@ not enabled for APNW provisioning.
 
 ## Swift clients
 
-Add this repository's `APNW` Swift package product. It supports iOS 15+,
+Add this repository's `APNW` Swift package product. It depends on
+[SwiftGateway](https://github.com/twodayslate/gateway-swift), which owns the shared
+`AppAttestIdentity`; the App Attest Worker is not a Swift dependency. APNW
+re-exports SwiftGateway, so APNW-only apps can create the identity with
+`import APNW`. It supports iOS 15+,
 macOS 12+, tvOS 15+, and watchOS 9+ at the API level; DeviceCheck determines
 runtime App Attest support. Share an identity with gateway:
 
@@ -137,8 +142,8 @@ across both clients in the main app. Each channel still needs an independent
 pair of capabilities. The APNW client has no unsigned fallback and does not
 automatically retry a failed provisioning transmission.
 
-The shared package documents
-[pending enrollment recovery](https://github.com/twodayslate/app-attest/blob/main/docs/swift.md).
+SwiftGateway documents
+[pending enrollment recovery](https://github.com/twodayslate/gateway-swift/blob/main/docs/app-attest.md).
 Other APNW operations continue to use their existing capability protocol and
 do not require an App Attest assertion.
 
