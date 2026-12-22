@@ -7,7 +7,7 @@ import {
   X509Certificate,
   cryptoProvider,
 } from "@peculiar/x509";
-import { decode } from "cbor-x";
+import { Decoder } from "cbor-x";
 import type { AppConfig } from "../apps";
 import {
   constantTimeEqual,
@@ -24,6 +24,8 @@ const APPLE_PRODUCTION_AAGUID = new Uint8Array([
 ]);
 const APPLE_DEVELOPMENT_AAGUID = new TextEncoder().encode("appattestdevelop");
 const encoder = new TextEncoder();
+// Apple's COSE key uses an untagged CBOR map with integer labels.
+const decoder = new Decoder({ mapsAsObjects: false });
 cryptoProvider.set(crypto);
 
 export class AppAttestVerificationError extends Error {
@@ -62,16 +64,18 @@ export async function verifyAttestation(input: {
   keyID: string;
   rootCertificatePem: string;
   teamID: string;
+  /** Trusted shared-service enrollment timestamp for historical certificate validation. */
+  verificationTime?: number;
 }): Promise<VerifiedAttestation> {
   try {
-    const envelope = decodeOne(input.attestation);
+    const envelope = requireMap(decodeOne(input.attestation));
     assertAllowedMapKeys(envelope, ["fmt", "authData", "attStmt"]);
-    const fmt = getMapValue(envelope, "fmt");
-    const authData = requireBytes(getMapValue(envelope, "authData"));
-    const statement = requireMap(getMapValue(envelope, "attStmt"));
+    const fmt = envelope.get("fmt");
+    const authData = requireBytes(envelope.get("authData"));
+    const statement = requireMap(envelope.get("attStmt"));
     assertAllowedMapKeys(statement, ["x5c", "receipt"]);
-    const x5c = getMapValue(statement, "x5c");
-    const receipt = requireBytes(getMapValue(statement, "receipt"));
+    const x5c = statement.get("x5c");
+    const receipt = requireBytes(statement.get("receipt"));
     if (fmt !== "apple-appattest" || !Array.isArray(x5c) || x5c.length !== 2) {
       throw new Error("envelope");
     }
@@ -80,7 +84,7 @@ export async function verifyAttestation(input: {
       (value) => new X509Certificate(asArrayBuffer(requireBytes(value))),
     );
     const root = new X509Certificate(input.rootCertificatePem);
-    await verifyCertificateChain(certificates, root);
+    await verifyCertificateChain(certificates, root, input.verificationTime);
     const leaf = certificates[0];
     if (!leaf) throw new Error("leaf");
     const leafConstraints = leaf.getExtension(BasicConstraintsExtension);
@@ -116,7 +120,7 @@ export async function verifyAttestation(input: {
       leaf,
       input.keyID,
     );
-    const signals = validateExtensions(parsed.extensions, input.app, input.appAttestEnvironment);
+    const signals = validateExtensions(parsed.extensions, input.app, input.appAttestEnvironment, "attestation");
     const publicKey = await leaf.publicKey.export(
       { name: "ECDSA", namedCurve: "P-256" },
       ["verify"],
@@ -133,29 +137,33 @@ export async function verifyAttestation(input: {
   }
 }
 
-export async function verifyAssertion(input: {
+interface AssertionPolicyInput {
   app: AppConfig;
   appAttestEnvironment: AppAttestEnvironment;
   assertion: Uint8Array;
-  clientDataHash: Uint8Array;
   previousCounter: number;
-  publicKeySpki: string;
   teamID: string;
+}
+
+async function readAssertion(input: AssertionPolicyInput) {
+  const envelope = requireMap(decodeOne(input.assertion));
+  assertAllowedMapKeys(envelope, ["signature", "authenticatorData"]);
+  const signature = requireBytes(envelope.get("signature"));
+  const authData = requireBytes(envelope.get("authenticatorData"));
+  const { counter, extensions } = await parseAssertionAuthenticatorData(
+    authData, input.teamID, input.app.bundleID,
+  );
+  if (counter === 0 || counter <= input.previousCounter) throw new Error("counter");
+  const signals = validateExtensions(extensions, input.app, input.appAttestEnvironment, "assertion");
+  return { signature, authData, policy: { counter, ...signals } };
+}
+
+export async function verifyAssertion(input: AssertionPolicyInput & {
+  clientDataHash: Uint8Array;
+  publicKeySpki: string;
 }): Promise<VerifiedAssertion> {
   try {
-    const envelope = requireMap(decodeOne(input.assertion));
-    assertAllowedMapKeys(envelope, ["signature", "authenticatorData"]);
-    const signature = requireBytes(getMapValue(envelope, "signature"));
-    const authData = requireBytes(getMapValue(envelope, "authenticatorData"));
-    const parsed = await parseAssertionAuthenticatorData(
-      authData,
-      input.teamID,
-      input.app.bundleID,
-    );
-    if (parsed.counter <= input.previousCounter || parsed.counter === 0) {
-      throw new Error("counter");
-    }
-
+    const { signature, authData, policy } = await readAssertion(input);
     const key = await crypto.subtle.importKey(
       "spki",
       asArrayBuffer(base64ToBytes(input.publicKeySpki)),
@@ -168,27 +176,24 @@ export async function verifyAssertion(input: {
       { name: "ECDSA", namedCurve: "P-256", hash: "SHA-256" } as EcdsaParams,
       asArrayBuffer(signature),
     );
-    if (
-      !webSignature ||
-      !(await crypto.subtle.verify(
-        { name: "ECDSA", hash: "SHA-256" },
-        key,
-        webSignature,
-        asArrayBuffer(
-          concatBytes(authData, requireLength(input.clientDataHash, 32)),
-        ),
-      ))
-    ) {
-      throw new Error("signature");
-    }
-    const signals = validateExtensions(
-      parsed.extensions,
-      input.app,
-      input.appAttestEnvironment,
+    const nonce = await crypto.subtle.digest(
+      "SHA-256",
+      asArrayBuffer(concatBytes(authData, requireLength(input.clientDataHash, 32))),
     );
-    return { counter: parsed.counter, ...signals };
-  } catch (error) {
-    if (error instanceof AppAttestVerificationError) throw error;
+    if (!webSignature || !(await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" }, key, webSignature, nonce,
+    ))) throw new Error("signature");
+    return policy;
+  } catch {
+    throw new AppAttestVerificationError();
+  }
+}
+
+/** The shared Worker verifies the signature and global counter during provisioning. */
+export async function validateAssertionPolicy(input: AssertionPolicyInput): Promise<VerifiedAssertion> {
+  try {
+    return (await readAssertion(input)).policy;
+  } catch {
     throw new AppAttestVerificationError();
   }
 }
@@ -200,7 +205,7 @@ async function parseAttestationAuthenticatorData(
   environment: AppAttestEnvironment,
   leaf: X509Certificate,
   keyID: string,
-): Promise<{ extensions?: MapLike }> {
+): Promise<{ extensions?: CborMap }> {
   if (authData.byteLength < 55) throw new Error("auth data");
   await verifyRpID(authData.subarray(0, 32), teamID, bundleID);
   const flags = authData[32] ?? 0;
@@ -224,12 +229,12 @@ async function parseAttestationAuthenticatorData(
   const coseEnd = cborItemEnd(authData, credentialEnd);
   const cose = requireMap(decodeOne(authData.subarray(credentialEnd, coseEnd)));
   assertAllowedMapKeys(cose, [1, 3, -1, -2, -3]);
-  const x = requireLength(requireBytes(getMapValue(cose, -2)), 32);
-  const y = requireLength(requireBytes(getMapValue(cose, -3)), 32);
+  const x = requireLength(requireBytes(cose.get(-2)), 32);
+  const y = requireLength(requireBytes(cose.get(-3)), 32);
   if (
-    getMapValue(cose, 1) !== 2 ||
-    getMapValue(cose, 3) !== -7 ||
-    getMapValue(cose, -1) !== 1
+    cose.get(1) !== 2 ||
+    cose.get(3) !== -7 ||
+    cose.get(-1) !== 1
   ) {
     throw new Error("COSE");
   }
@@ -257,11 +262,13 @@ async function parseAssertionAuthenticatorData(
   authData: Uint8Array,
   teamID: string,
   bundleID: string,
-): Promise<{ counter: number; extensions?: MapLike }> {
+): Promise<{ counter: number; extensions?: CborMap }> {
   if (authData.byteLength < 37) throw new Error("auth data");
   await verifyRpID(authData.subarray(0, 32), teamID, bundleID);
   const flags = authData[32] ?? 0;
-  if ((flags & 0x40) !== 0) throw new Error("AT");
+  // Apple can set AT even on a 37-byte assertion. Only enrollment has
+  // credential data. An advertised extension map must still be present.
+  if ((flags & 0x80) !== 0 && authData.byteLength === 37) throw new Error("extensions");
   return {
     counter: readUint32(authData, 33),
     ...(authData.byteLength > 37
@@ -287,8 +294,9 @@ async function verifyRpID(
 async function verifyCertificateChain(
   certificates: X509Certificate[],
   root: X509Certificate,
+  verificationTime = Date.now(),
 ): Promise<void> {
-  const now = Date.now();
+  const now = verificationTime;
   for (const certificate of [...certificates, root]) {
     if (
       certificate.notBefore.getTime() >= now ||
@@ -303,7 +311,7 @@ async function verifyCertificateChain(
     if (!certificate || !issuer || certificate.issuer !== issuer.subject) {
       throw new Error("certificate chain");
     }
-    if (!(await certificate.verify({ publicKey: issuer }))) {
+    if (!(await certificate.verify({ publicKey: issuer, date: new Date(now) }))) {
       throw new Error("certificate signature");
     }
     if (index > 0) {
@@ -319,19 +327,27 @@ async function verifyCertificateChain(
   }
 }
 
-type MapLike = Map<unknown, unknown> | Record<string, unknown>;
+type CborMap = Map<unknown, unknown>;
 
 function validateExtensions(
-  extensions: MapLike | undefined,
+  extensions: CborMap | undefined,
   app: AppConfig,
   environment: AppAttestEnvironment,
+  kind: "attestation" | "assertion",
 ): { validationCategory?: number; bundleVersion?: string } {
   if (!extensions) {
     if (app.appAttest.extensionPolicy === "required") throw new Error("extensions");
     return {};
   }
-  const categoryValue = getMapValue(extensions, "apple_validation_category_01");
-  const bundleVersion = getMapValue(extensions, "apple_bundle_version_01");
+  const property = (name: string, alias: string): unknown => {
+    if (kind === "assertion" && extensions.has(alias)) {
+      if (extensions.has(name)) throw new Error("ambiguous extension");
+      return extensions.get(alias);
+    }
+    return extensions.get(name);
+  };
+  const categoryValue = property("apple_validation_category_01", "validationCategory");
+  const bundleVersion = property("apple_bundle_version_01", "bundleVersion");
   let validationCategory: number;
   if (categoryValue instanceof Uint8Array && categoryValue.byteLength === 4) {
     validationCategory = new DataView(
@@ -340,6 +356,7 @@ function validateExtensions(
       categoryValue.byteLength,
     ).getUint32(0, true);
   } else if (
+    kind === "assertion" && extensions.has("validationCategory") &&
     typeof categoryValue === "number" &&
     Number.isSafeInteger(categoryValue) &&
     categoryValue >= 0
@@ -349,7 +366,7 @@ function validateExtensions(
     throw new Error("validation category");
   }
   if (
-    typeof bundleVersion !== "string" ||
+    typeof bundleVersion !== "string" || bundleVersion.trim().length === 0 ||
     !app.appAttest.allowedValidationCategories[environment].includes(
       validationCategory,
     )
@@ -406,7 +423,7 @@ function readDer(
 function decodeOne(bytes: Uint8Array): unknown {
   const end = cborItemEnd(bytes, 0);
   if (end !== bytes.byteLength) throw new Error("trailing CBOR");
-  return decode(bytes);
+  return decoder.decode(bytes);
 }
 
 function cborItemEnd(bytes: Uint8Array, offset: number, depth = 0): number {
@@ -435,7 +452,7 @@ function cborItemEnd(bytes: Uint8Array, offset: number, depth = 0): number {
     const keys = new Set<string>();
     for (let index = 0; index < value; index += 1) {
       const keyEnd = cborItemEnd(bytes, cursor, depth + 1);
-      const key = decode(bytes.subarray(cursor, keyEnd));
+      const key = decoder.decode(bytes.subarray(cursor, keyEnd));
       if (typeof key !== "string" && typeof key !== "number") {
         throw new Error("CBOR map key");
       }
@@ -468,46 +485,16 @@ function readCborLength(
   return { value, next: offset + length };
 }
 
-function getMapValue(map: unknown, key: string | number): unknown {
-  if (map instanceof Map) return map.get(key);
-  if (typeof map === "object" && map !== null && !Array.isArray(map)) {
-    return Object.prototype.hasOwnProperty.call(map, String(key))
-      ? (map as Record<string, unknown>)[String(key)]
-      : undefined;
-  }
-  return undefined;
+function requireMap(value: unknown): CborMap {
+  if (!(value instanceof Map)) throw new Error("map");
+  return value;
 }
 
-function requireMap(value: unknown): MapLike {
-  if (
-    value instanceof Map ||
-    (typeof value === "object" && value !== null && !Array.isArray(value))
-  ) {
-    return value as MapLike;
-  }
-  throw new Error("map");
-}
-
-function assertAllowedMapKeys(
-  value: unknown,
-  allowedKeys: readonly (string | number)[],
-): void {
-  const map = requireMap(value);
-  const keys =
-    map instanceof Map
-      ? [...map.keys()]
-      : Object.keys(map);
-  if (
-    keys.some(
-      (key) =>
-        (typeof key !== "string" && typeof key !== "number") ||
-        !allowedKeys.some(
-          (allowed) =>
-            typeof allowed === typeof key && String(allowed) === String(key),
-        ),
-    )
-  ) {
-    throw new Error("unknown map key");
+function assertAllowedMapKeys(map: CborMap, allowed: readonly (string | number)[]): void {
+  for (const key of map.keys()) {
+    if ((typeof key !== "string" && typeof key !== "number") || !allowed.includes(key)) {
+      throw new Error("unknown map key");
+    }
   }
 }
 

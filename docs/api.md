@@ -51,6 +51,14 @@ Content-Type: application/json
 
 3. Decode the returned unpadded-base64url `challenge` and calculate
    `SHA256(challengeBytes)`.
+   The response includes `challengeID`, `challenge`, `expiresIn: 300`, and
+   `registered`, plus an optional opaque `buildPolicyId` for enrollment.
+   If `registered` is true, reuse the enrollment and skip directly
+   to provisioning with a fresh `provision_channel` challenge.
+   For a previously confirmed enrollment, `registered: false` requires a new
+   hardware key and enrollment. APNW requests this when the latest available
+   verified fraud receipt has expired. The shared Swift identity handles the
+   replacement and persists it for both gateway and APNW.
 4. Pass that digest to `attestKey(_:clientDataHash:)`.
 5. Submit:
 
@@ -65,16 +73,43 @@ Content-Type: application/json
 }
 ```
 
-The server consumes the five-minute challenge before expensive validation. It
+Keep the key ID, challenge ID and attestation together until registration is
+confirmed. After a timeout or `503`, request an `attest_key` challenge for the
+same key to check `registered`. If true, proceed to provisioning. Otherwise
+retry the original submission with bounded backoff while its five-minute
+challenge remains valid. A new challenge ID cannot replace the original one.
+APNW accepts one in-flight enrollment per challenge and returns `503` for an
+overlapping attempt. A successful enrollment or definitive rejection consumes
+the challenge. This retry procedure applies only to enrollment.
+
+When the shared Worker verifies the proof but excludes the build, APNW returns
+HTTP `403` with `error.code` set to `build_not_allowed` and the rejecting revision
+in `error.buildPolicyId`. Policy can change after challenge issuance. Discard
+the consumed proof and associate the denial with the installation that generated
+it. Compare the revision on the denial to future challenges. Older Workers may
+omit the revision. Invalid enrollment evidence still receives an opaque `404`.
+
+Registration checks preserve pending enrollment challenges without extending
+their expiry. Each key can have eight outstanding challenges. If all eight
+are pending enrollments, requests for a new challenge return `429` with
+`Retry-After`. Existing challenges can still be submitted until they expire.
+
+Through the private shared Worker and APNW's policy checks, the server
 verifies exactly one bounded CBOR object, the two-certificate chain to the
 configured Apple root, certificate validity and constraints, Apple nonce,
 credential/public-key match, RP ID, AAGUID environment, zero counter, and
 distribution extensions. It stores a second-order key reference, SPKI public
-key, counter, and policy signals—not the raw attestation. It immediately sends
-the untrusted fraud receipt to Apple's matching App Attest environment, verifies
-the returned PKCS#7 signature and chain, then binds the fresh receipt's App ID,
-DER public key, and risk metric to the registered key. The latest signed receipt
-is refreshed after its `notBefore` time.
+key, counter, and policy signals in APNW. The shared service retains the original
+verified enrollment evidence for reuse by other trusted service audiences.
+APNW verifies the enrollment receipt, sends its base64 encoding to Apple's
+matching App Attest environment, and verifies the fresh PKCS#7 receipt.
+Both receipts chain to Apple Root CA G3. APNW checks the App ID and extracts
+the public key from the DER certificate in field 3 to match the enrolled key.
+The latest signed receipt is refreshed after its `notBefore` time.
+If it expires between challenge issuance and provisioning, the server returns
+`409` with `error.code: "enrollment_required"`. Start provisioning again with a
+fresh challenge; the Swift client returns the response without automatically
+replaying the provisioning transmission.
 
 The checked-in app policy in `src/apps.ts` rejects channel provisioning while a
 verified risk metric exceeds `maxFraudRiskMetric`. Temporary Apple,
@@ -115,6 +150,12 @@ bindingDigest = SHA256(UTF8([
 clientDataHash = SHA256(challengeBytes || bindingDigest)
 ```
 
+APNW accepts Apple's 37-byte assertion data with or without the AT flag.
+If present, the distribution and build extensions follow the counter.
+APNW recognizes both `validationCategory` and `bundleVersion` and their
+`apple_validation_category_01` and `apple_bundle_version_01` forms. Sending
+both names for the same property is ambiguous and fails validation.
+
 Generate the App Attest assertion with that hash, then submit:
 
 ```http
@@ -130,9 +171,13 @@ Content-Type: application/json
 }
 ```
 
-APNW validates the signature, RP ID, policy extensions, and a strictly
-increasing unsigned counter, then atomically advances the counter. Provisioning
+APNW validates the RP ID, policy extensions, environment, and capability binding.
+The shared Worker verifies the signature and atomically advances the strictly
+increasing counter across both gateway and APNW requests. APNW mirrors the
+accepted counter in its policy cache before provisioning. Provisioning
 is idempotent only with the same administrator digest.
+
+See [shared App Attest configuration](shared-app-attest.md).
 
 ## Device registration
 

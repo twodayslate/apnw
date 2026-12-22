@@ -121,8 +121,12 @@ Attest key ID selects its shard using the high bits of SHA-256:
 shard = SHA-256(appID + "\0" + appAttestKeyIDBytes) mod 256
 ```
 
-Each shard keeps a bounded set of App Attest challenges, verified public keys,
-assertion counters, fraud-assessment receipts, and per-key abuse-control state.
+Each shard keeps a bounded set of APNW capability-bound challenge references,
+verified public-key/policy cache rows, mirrored assertion counters,
+fraud-assessment receipts, and per-key abuse-control state. Enrollment and global
+assertion-counter authority live in the private shared App Attest Worker/D1,
+called through a service binding with the fixed `apnw` audience. Gateway can use
+the same enrollment. See [shared enrollment and Swift identity](docs/shared-app-attest.md).
 Shard names come only from the checked-in app registry, shard version, and
 bounded shard index, so attacker-controlled key IDs or capabilities cannot create
 additional provisioning objects. All operations for one App Attest key reach the
@@ -265,7 +269,9 @@ Content-Type: application/json
 ```
 
 The selected Provisioning Durable Object shard returns a random, single-use
-challenge identifier and challenge value with a maximum five-minute lifetime. It
+challenge identifier and a challenge value issued by the shared Worker with a
+maximum five-minute lifetime. The response also reports whether the shared key
+is already `registered`, so another audience's enrollment can be reused. It
 retains only a bounded number of outstanding challenges and prunes expired
 entries before issuing new ones. This endpoint uses edge and per-key abuse
 controls and never accesses a Channel Durable Object. Source IP is only a
@@ -289,13 +295,13 @@ Content-Type: application/json
 }
 ```
 
-The selected Provisioning Durable Object shard performs Apple's complete server-side
-verification procedure, including the Apple certificate chain, challenge nonce,
+The selected Provisioning Durable Object shard calls the private shared Worker
+for enrollment verification and applies APNW's additional policy, including the Apple certificate chain, challenge nonce,
 credential ID, RP ID for the selected app, App Attest environment, initial
 counter, validation category, and bundle version. On success, it stores the
 public key, a digest of the key ID, the fraud-assessment receipt, the current
-assertion counter, and bounded quota metadata. It never stores the raw
-attestation object.
+assertion counter mirror, and bounded quota metadata. The shared Worker retains
+the verified enrollment evidence; APNW does not store the raw attestation object.
 
 Duplicate registration of the same verified key is idempotent. A key ID already
 associated with different verified key material is rejected. Invalid
@@ -327,7 +333,8 @@ The App Attest assertion signs canonical client data containing:
 
 The selected Provisioning Durable Object shard verifies the stored public key,
 RP ID, strictly increasing assertion counter, challenge, environment, validation
-category, and bundle version. It atomically consumes the challenge and updates
+category, and bundle version. The shared Worker verifies the signature and
+atomically advances the global counter. APNW consumes its capability-bound challenge and updates
 per-key abuse state before authorizing Channel Durable Object initialization.
 
 Provisioning controls are rate-based abuse protections, not product or capacity
@@ -555,8 +562,10 @@ details after the seven-day window and retain no permanent delivery history.
 The fixed provisioning shard set stores only the App Attest public key and
 security metadata needed to verify assertions, prevent replay, assess fraud, and
 enforce per-key abuse controls. App Attest key IDs are stored and looked up by
-digest. Challenges expire within five minutes. Raw assertions and attestation
-objects are discarded after verification. These records are pseudonymous
+digest. Challenges expire within five minutes. Raw assertions are discarded after
+verification. The private shared service retains enrollment evidence for
+service-specific policy validation; APNW discards its raw attestation copy.
+These records are pseudonymous
 device-level security data and must not be joined to channel, pairing, CloudKit,
 participant, or notification-delivery data.
 
@@ -911,10 +920,8 @@ The server remains generic; these changes occur in the Chain of Custody app:
    canonical event UUID, client creation time, application event name, and
    canonical JSON data. Resolve capabilities from Keychain immediately before
    transport.
-8. Add a schema-compatible migration for existing pairings without capabilities.
-   Only the pairing creator generates and privately retains the administrator
-   capability; provisioning an existing migrated shared capability is
-   idempotent.
+8. Have the pairing creator generate and privately retain the administrator
+   capability.
 9. Generate independent random 256-bit installation ID and installation
    capability values. Store the capability in Keychain and only the
    non-authorizing installation ID in the shared App Group.
@@ -1096,7 +1103,7 @@ Exit criteria:
 
 - Add main-app App Attest key creation, attestation, assertion, and recovery.
 - Add shared-channel, administrator, and installation capabilities, Keychain
-  storage, provisioning, and migration behavior.
+  storage and provisioning behavior.
 - Keep App Attest operations out of the Messages extension.
 - Add device-token capture and App Group persistence.
 - Add device registration reconciliation.

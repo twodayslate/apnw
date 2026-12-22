@@ -22,15 +22,24 @@ notifications, or plaintext CloudKit fields.
 
 ## App Attest lifecycle
 
+Use the `APNW` Swift package's `APNWProvisioningClient` with a persistent
+`AppAttestIdentity`. Pass that same identity to `GatewayClient` when both
+services use the shared backend. This enrolls once and serializes signed sends
+across services. See [shared setup and Swift example](shared-app-attest.md).
+
+For a custom client, the lifecycle is:
+
 1. Call `DCAppAttestService.shared.generateKey()` once and immediately persist
    the returned key ID. The private key cannot be rediscovered.
-2. Obtain an `attest_key` challenge and call
+2. Obtain an `attest_key` challenge. If `registered` is true, reuse the shared
+   enrollment and proceed to provisioning. Otherwise, call
    `attestKey(_:clientDataHash:)` using `SHA256(challengeBytes)`.
 3. Register the attestation with APNW.
 4. For each new channel, obtain a `provision_channel` challenge while presenting
    the channel and administrator capabilities.
 5. Calculate the exact binding in [api.md](api.md), serialize assertion
-   generation per key, and call `generateAssertion(_:clientDataHash:)`.
+   generation and transmission per key across all services, and call
+   `generateAssertion(_:clientDataHash:)`.
 6. Submit the assertion and retain the channel only after APNW confirms
    provisioning.
 

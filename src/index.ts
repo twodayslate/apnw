@@ -1,4 +1,5 @@
 import { ProvisioningObject } from "./appattest/ProvisioningObject";
+import { callShared } from "./appattest/shared";
 import {
   AppAttestVerificationError,
   normalizeAppAttestKeyID,
@@ -263,6 +264,8 @@ async function route(
         challengeID: result.challengeID,
         challenge: result.challenge,
         expiresIn: result.expiresIn,
+        registered: result.registered,
+        buildPolicyId: result.buildPolicyId,
       },
       { outcome: "challenge_issued", httpStatus: 201 },
       201,
@@ -593,6 +596,7 @@ export async function runtimeReady(env: Env): Promise<boolean> {
   }
   try {
     await Promise.all([
+      callShared(env, "", "health", {}),
       channelReference(env.LOG_CORRELATION_KEY, "readiness"),
       getProviderToken(
         env.APNS_TEAM_ID,
@@ -726,9 +730,18 @@ function mutationFailure(result: {
 
 function provisioningFailure(result: {
   ok: false;
-  code: "invalid_attestation" | "rate_limited";
+  code: "invalid_attestation" | "build_not_allowed" | "rate_limited" | "verification_unavailable" | "enrollment_required";
+  buildPolicyId?: string;
   retryAfter?: number;
 }): Completed {
+  if (result.code === "enrollment_required") return error(409, "enrollment_required", "Fresh app enrollment required", "attestation_rejected");
+  if (result.code === "build_not_allowed") {
+    return {
+      response: json({ error: { code: result.code, message: "App build not allowed", buildPolicyId: result.buildPolicyId } }, 403),
+      details: { outcome: "attestation_rejected", httpStatus: 403 },
+    };
+  }
+  if (result.code === "verification_unavailable") return error(503, "unavailable", "Service unavailable", "attestation_unavailable");
   return result.code === "rate_limited"
     ? error(
         429,

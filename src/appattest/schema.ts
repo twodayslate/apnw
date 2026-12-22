@@ -1,10 +1,22 @@
 import type { SchemaMigration } from "../storage/schema";
 
-// This is the first deployable schema. Future changes must increment the
-// version and add one sequential migration for every deployed version.
-export const PROVISIONING_SCHEMA_VERSION = 1;
+// Increment this value for each shipped schema and append the sequential
+// migration to PROVISIONING_SCHEMA_MIGRATIONS.
+export const PROVISIONING_SCHEMA_VERSION = 2;
 
-export const PROVISIONING_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [];
+export const PROVISIONING_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
+  {
+    fromVersion: 1,
+    toVersion: 2,
+    // v1 can't distinguish a submitted enrollment from a status check. Keep
+    // outstanding enrollment challenges for the rest of their original TTL.
+    statements: `
+      ALTER TABLE challenges ADD COLUMN enrollment_pending INTEGER NOT NULL DEFAULT 0;
+      UPDATE challenges SET enrollment_pending = 1
+        WHERE purpose = 'key-attestation' AND used_at IS NULL;
+    `,
+  },
+];
 
 export const PROVISIONING_SCHEMA = `
   CREATE TABLE IF NOT EXISTS schema_metadata (
@@ -20,7 +32,8 @@ export const PROVISIONING_SCHEMA = `
     key_id TEXT NOT NULL,
     binding_digest TEXT,
     expires_at INTEGER NOT NULL,
-    used_at INTEGER
+    used_at INTEGER,
+    enrollment_pending INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE IF NOT EXISTS app_attest_keys (
     key_id TEXT PRIMARY KEY,

@@ -37,7 +37,7 @@ describe("App Attest provisioning shards", () => {
       );
       for (
         let index = 0;
-        index < MAX_OUTSTANDING_CHALLENGES_PER_SHARD;
+        index < MAX_OUTSTANDING_CHALLENGES_PER_SHARD - 4;
         index += 1
       ) {
         const bytes = new Uint8Array(32);
@@ -50,6 +50,13 @@ describe("App Attest provisioning shards", () => {
           }),
         ).resolves.toMatchObject({ ok: true });
       }
+      const concurrent = await Promise.all(Array.from({ length: 16 }, (_, index) => {
+        const bytes = new Uint8Array(32);
+        new DataView(bytes.buffer).setUint32(0, MAX_OUTSTANDING_CHALLENGES_PER_SHARD + index);
+        return stub.issueChallenge({ appID: "chain_of_custody", keyID: base64(bytes), purpose: "key-attestation" });
+      }));
+      expect(concurrent.filter((result) => result.ok)).toHaveLength(4);
+      expect(concurrent.filter((result) => !result.ok && result.code === "rate_limited")).toHaveLength(12);
       const overflowKey = new Uint8Array(32);
       new DataView(overflowKey.buffer).setUint32(
         0,

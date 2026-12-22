@@ -13,6 +13,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  swift:
+    name: Test Swift provisioning client
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test -Xswiftc -strict-concurrency=complete
+
   test:
     name: Typecheck and test
     runs-on: ubuntu-latest
@@ -37,6 +45,9 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      - name: Verify shared App Attest integration
+        run: npm run test:shared
 
   bundle:
     name: Validate Worker bundles

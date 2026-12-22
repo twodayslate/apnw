@@ -5,7 +5,7 @@
   "description": "Apple Push Notification Worker for Cloudflare",
   "type": "module",
   "scripts": {
-    "check": "npm run typecheck && npm test",
+    "check": "npm run typecheck && npm test && npm run test:shared",
     "deploy:dev": "wrangler deploy --env=\"\"",
     "deploy:production": "wrangler deploy --env production --var SERVICE_VERSION:$(git rev-parse --verify HEAD)",
     "dev": "wrangler dev",
@@ -13,17 +13,21 @@
     "load-test": "node scripts/load-test.mjs",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "types": "wrangler types"
+    "types": "wrangler types",
+    "test:shared": "node --test integration/shared-worker.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.18.8",
     "@cloudflare/workers-types": "5.20260726.1",
+    "@twodayslate/app-attest": "https://codeload.github.com/twodayslate/app-attest/tar.gz/a29db8c8a8a06ec63a74ac73e66a31564d7f5254",
+    "esbuild": "^0.19.12",
+    "miniflare": "^5.20261217.1",
     "typescript": "7.0.2",
     "vitest": "4.1.10",
     "wrangler": "4.114.0"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "dependencies": {
     "@peculiar/x509": "^2.0.0",

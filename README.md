@@ -8,7 +8,7 @@ hidden from Cloudflare and APNs.
 
 This implementation includes:
 
-- Apple App Attest key registration, signed DeviceCheck fraud-receipt
+- Shared Apple App Attest key registration, signed DeviceCheck fraud-receipt
   assessment, and assertion-gated channel provisioning.
 - Separate 256-bit channel, channel-administrator, and installation
   capabilities.
@@ -49,7 +49,7 @@ membership, and does not prevent an authorized participant from deliberately
 sharing a capability. Capability distribution and membership remain the app's
 responsibility.
 
-Key registration exchanges Apple's untrusted attestation receipt for a signed
+Key registration exchanges Apple's verified attestation receipt for a signed
 risk receipt, verifies its chain, App ID, public key, age, and metric, and
 refreshes it after Apple's `notBefore` time. A known metric above the checked-in
 app threshold blocks provisioning. Apple or network unavailability is retried
@@ -60,6 +60,8 @@ with bounded backoff and does not create a service-wide availability ceiling.
 ```mermaid
 flowchart LR
   App["Main iOS app"] -->|"challenge + attestation/assertion"| Provision["256 Provisioning Durable Object shards"]
+  Provision -->|"private service binding"| Attest["Shared App Attest Worker + D1"]
+  Gateway["Gateway Worker"] -->|"private service binding"| Attest
   App -->|"capability-authenticated API"| Worker["Cloudflare Worker"]
   Worker --> Channel["Channel Durable Object"]
   Channel -->|"small snapshot"| APNs["APNs"]
@@ -83,6 +85,8 @@ fixed outbound request to Apple.
 - [docs/api.md](docs/api.md) — exact API and canonical App Attest binding.
 - [docs/ios-integration.md](docs/ios-integration.md) — main-app, Keychain,
   CloudKit, APNs, and outbox integration.
+- [docs/shared-app-attest.md](docs/shared-app-attest.md) — shared gateway/APNW
+  enrollment, Swift identity, and private bindings.
 - [docs/security.md](docs/security.md) — threat model, invariants, and residual
   risks.
 - [docs/deployment.md](docs/deployment.md) — environment setup, queues, secrets,
@@ -91,15 +95,16 @@ fixed outbound request to Apple.
   runbook.
 - `src/apps.ts` — bundle IDs, App Attest policy, shard version, and generic
   fallback alerts.
-- `src/appattest/` — bounded CBOR/authenticator and ASN.1 receipt parsing, X.509
-  and PKCS#7 verification, challenges, key state, fraud policy, and assertion
-  counters.
+- `src/appattest/` — shared verification adapter, bounded authenticator and
+  receipt parsing, challenge/capability binding, and APNW fraud policy cache.
+- `Sources/APNW/` — Swift channel-provisioning client using the shared
+  `AppAttestIdentity` package.
 - `src/channel/` — registration, idempotency, outbox, delivery, cleanup, and
   tombstones.
 
 ## Local setup
 
-Requirements are Node.js 22 or newer and a Cloudflare account supporting
+Requirements are Node.js 24 or newer and a Cloudflare account supporting
 SQLite Durable Objects, Queues, and Analytics Engine.
 
 ```bash
@@ -111,6 +116,8 @@ npm run dev
 
 Populate `.dev.vars` with development-only credentials. Never install
 production APNs or DeviceCheck private keys in the development Worker.
+Run the private App Attest Worker alongside APNW, as described in
+[shared setup](docs/shared-app-attest.md).
 
 Generate each server secret or application capability from 32 random bytes:
 
@@ -157,6 +164,7 @@ dictionary. The complete APNs payload is limited to 4,096 bytes.
 ```bash
 npm run check
 npx wrangler deploy --dry-run
+swift test -Xswiftc -strict-concurrency=complete
 ```
 
 The Worker-runtime suite covers:
@@ -173,7 +181,8 @@ The Worker-runtime suite covers:
   repeated-token quarantine, and token-rotation races;
 - telemetry privacy and failure isolation.
 
-Tests use generated certificates and a test APNs key and do not contact Apple.
+Tests use historical Apple-signed examples, generated certificates, and a
+test APNs key. They run without contacting Apple.
 
 ## Production
 

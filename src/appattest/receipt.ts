@@ -4,15 +4,23 @@ import {
   Certificate,
   ContentInfo,
   SignedData,
+  id_ContentType_Data,
   id_ContentType_SignedData,
   setEngine,
 } from "pkijs";
+import type { AppAttestEnvironment } from "../types";
+import { receiptRootBase64 } from "./receipt-root";
 
 setEngine("webcrypto", crypto, crypto.subtle);
+
+const receiptRoot = Certificate.fromBER(asArrayBuffer(base64ToBytes(receiptRootBase64)));
+const text = new TextDecoder("utf-8", { fatal: true });
 
 export interface AppAttestReceiptClaims {
   appID: string;
   attestedPublicKey: Uint8Array;
+  clientDataHash?: Uint8Array;
+  environment?: string;
   creationTime: number;
   expirationTime?: number;
   notBefore?: number;
@@ -20,48 +28,42 @@ export interface AppAttestReceiptClaims {
   riskMetric?: number;
 }
 
-export async function verifyAppAttestReceipt(input: {
+type ReceiptInput = {
   expectedAppID: string;
   expectedPublicKeySpki: string;
+  environment: AppAttestEnvironment;
   receipt: Uint8Array;
-  requireRiskMetric: boolean;
-  rootCertificatePem: string;
-}): Promise<AppAttestReceiptClaims> {
-  const receiptAsn = asn1js.fromBER(asArrayBuffer(input.receipt));
-  if (receiptAsn.offset !== input.receipt.byteLength) {
-    throw new Error("Invalid App Attest receipt");
-  }
-  const contentInfo = new ContentInfo({ schema: receiptAsn.result });
-  if (contentInfo.contentType !== id_ContentType_SignedData) {
-    throw new Error("Invalid App Attest receipt");
-  }
-  const signedData = new SignedData({ schema: contentInfo.content });
-  const rootAsn = asn1js.fromBER(pemToDer(input.rootCertificatePem));
-  if (rootAsn.offset === -1) throw new Error("Invalid App Attest root");
-  const root = new Certificate({ schema: rootAsn.result });
+} & (
+  // Only the trusted shared enrollment can supply a historical verification time.
+  | { type: "ATTEST"; verificationTime: number; clientDataHash: Uint8Array }
+  | { type: "RECEIPT" }
+);
+
+export async function verifyAppAttestReceipt(input: ReceiptInput): Promise<AppAttestReceiptClaims> {
+  const now = input.type === "ATTEST" ? input.verificationTime : Date.now();
+  if (!Number.isFinite(now)) throw new Error("Invalid receipt verification time");
+  const { signedData, payload } = readReceipt(input.receipt);
   const verified = await signedData.verify({
     signer: 0,
-    trustedCerts: [root],
+    checkDate: new Date(now),
+    trustedCerts: [receiptRoot],
     checkChain: true,
     passedWhenNotRevValues: true,
   });
   if (!verified) throw new Error("Invalid App Attest receipt");
-  const content = signedData.encapContentInfo.eContent;
-  if (!content) throw new Error("Invalid App Attest receipt");
-  const payload = octetStringBytes(content);
   const claims = parseAppAttestReceiptPayload(payload);
+  const expectedEnvironment = input.environment === "development" ? "sandbox" : "production";
   if (
+    claims.receiptType !== input.type ||
     claims.appID !== input.expectedAppID ||
+    (claims.environment !== undefined && claims.environment !== expectedEnvironment) ||
     !constantTimeBytes(
       claims.attestedPublicKey,
       base64ToBytes(input.expectedPublicKeySpki),
     ) ||
-    (input.requireRiskMetric && claims.riskMetric === undefined)
-  ) {
-    throw new Error("Invalid App Attest receipt");
-  }
-  const now = Date.now();
-  if (
+    (input.type === "ATTEST" && (!claims.clientDataHash ||
+      !constantTimeBytes(claims.clientDataHash, input.clientDataHash))) ||
+    (input.type === "RECEIPT" && claims.riskMetric === undefined) ||
     claims.creationTime > now + 60_000 ||
     claims.creationTime < now - 5 * 60_000 ||
     (claims.expirationTime !== undefined && claims.expirationTime <= now)
@@ -69,6 +71,26 @@ export async function verifyAppAttestReceipt(input: {
     throw new Error("Invalid App Attest receipt");
   }
   return claims;
+}
+
+// Only inspect receipts already verified before insertion into APNW's policy cache.
+// This determines when enrollment must be replaced; it never grants access.
+export function cachedReceiptExpired(receipt: Uint8Array): boolean {
+  const { payload } = readReceipt(receipt);
+  const { expirationTime } = parseAppAttestReceiptPayload(payload);
+  return expirationTime !== undefined && expirationTime <= Date.now();
+}
+
+function readReceipt(receipt: Uint8Array): { signedData: SignedData; payload: Uint8Array } {
+  const receiptAsn = asn1js.fromBER(asArrayBuffer(receipt));
+  if (receiptAsn.offset !== receipt.byteLength) throw new Error("Invalid App Attest receipt");
+  const contentInfo = new ContentInfo({ schema: receiptAsn.result });
+  if (contentInfo.contentType !== id_ContentType_SignedData) throw new Error("Invalid App Attest receipt");
+  const signedData = new SignedData({ schema: contentInfo.content });
+  const { eContent, eContentType } = signedData.encapContentInfo;
+  if (eContentType !== id_ContentType_Data || !(eContent instanceof asn1js.OctetString) ||
+      signedData.signerInfos.length !== 1) throw new Error("Invalid App Attest receipt");
+  return { signedData, payload: new Uint8Array(eContent.getValue()) };
 }
 
 export function parseAppAttestReceiptPayload(
@@ -93,31 +115,36 @@ export function parseAppAttestReceiptPayload(
     }
     const fieldType = type.valueBlock.valueDec;
     if (fields.has(fieldType)) throw new Error("Duplicate receipt field");
-    fields.set(fieldType, octetStringBytes(value));
+    fields.set(fieldType, new Uint8Array(value.getValue()));
   }
 
-  const appID = parseReceiptString(requireField(fields, 2));
-  const attestedPublicKey = parseReceiptBase64(requireField(fields, 3));
-  const receiptType = parseReceiptString(requireField(fields, 6));
+  // Apple's OCTET STRINGs contain raw UTF-8 or binary data. Field 3 is
+  // the attested certificate, whose public key must match the stored SPKI.
+  const appID = text.decode(requireField(fields, 2));
+  const attestedPublicKey = receiptPublicKey(requireField(fields, 3));
+  const clientDataHash = fields.get(4);
+  const receiptType = text.decode(requireField(fields, 6));
+  const environment = fields.get(7);
   const creationTime = parseReceiptDate(requireField(fields, 12));
   if (receiptType !== "ATTEST" && receiptType !== "RECEIPT") {
     throw new Error("Invalid App Attest receipt payload");
   }
   const riskValue = fields.get(17);
-  const riskMetric = riskValue
-    ? Number.parseInt(parseReceiptString(riskValue), 10)
-    : undefined;
-  if (
-    riskMetric !== undefined &&
-    (!Number.isSafeInteger(riskMetric) || riskMetric < 0)
-  ) {
-    throw new Error("Invalid App Attest receipt payload");
+  let riskMetric: number | undefined;
+  if (riskValue) {
+    const decimal = text.decode(riskValue);
+    if (!/^[0-9]+$/.test(decimal) || !Number.isSafeInteger(Number(decimal))) {
+      throw new Error("Invalid App Attest receipt metric");
+    }
+    riskMetric = Number(decimal);
   }
   const notBeforeValue = fields.get(19);
   const expirationValue = fields.get(21);
   return {
     appID,
     attestedPublicKey,
+    ...(clientDataHash && { clientDataHash }),
+    ...(environment && { environment: text.decode(environment) }),
     creationTime,
     receiptType,
     ...(riskMetric !== undefined ? { riskMetric } : {}),
@@ -130,66 +157,17 @@ export function parseAppAttestReceiptPayload(
   };
 }
 
-function parseReceiptString(bytes: Uint8Array): string {
-  const parsed = asn1js.fromBER(asArrayBuffer(bytes));
-  if (
-    parsed.offset !== bytes.byteLength ||
-    !(
-      parsed.result instanceof asn1js.Utf8String ||
-      parsed.result instanceof asn1js.IA5String
-    )
-  ) {
-    throw new Error("Invalid App Attest receipt field");
-  }
-  return parsed.result.valueBlock.value;
-}
-
-function parseReceiptBase64(bytes: Uint8Array): Uint8Array {
-  const value = parseReceiptString(bytes);
-  if (
-    value.length === 0 ||
-    value.length % 4 !== 0 ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(value)
-  ) {
-    throw new Error("Invalid App Attest receipt field");
-  }
-  try {
-    return Uint8Array.from(atob(value), (character) =>
-      character.charCodeAt(0),
-    );
-  } catch {
-    throw new Error("Invalid App Attest receipt field");
-  }
+function receiptPublicKey(der: Uint8Array): Uint8Array {
+  const { result, offset } = asn1js.fromBER(asArrayBuffer(der));
+  if (offset !== der.length) throw new Error("Invalid App Attest receipt field");
+  const certificate = new Certificate({ schema: result });
+  return new Uint8Array(certificate.subjectPublicKeyInfo.toSchema().toBER(false));
 }
 
 function parseReceiptDate(bytes: Uint8Array): number {
-  const value = parseReceiptString(bytes);
-  const timestamp = Date.parse(value);
-  if (!Number.isFinite(timestamp)) {
-    throw new Error("Invalid App Attest receipt date");
-  }
+  const timestamp = Date.parse(text.decode(bytes));
+  if (!Number.isFinite(timestamp)) throw new Error("Invalid App Attest receipt date");
   return timestamp;
-}
-
-function octetStringBytes(value: asn1js.OctetString): Uint8Array {
-  if (value.valueBlock.isConstructed) {
-    const parts = value.valueBlock.value.map((part) => {
-      if (!(part instanceof asn1js.OctetString)) {
-        throw new Error("Invalid App Attest receipt");
-      }
-      return octetStringBytes(part);
-    });
-    const result = new Uint8Array(
-      parts.reduce((length, part) => length + part.byteLength, 0),
-    );
-    let offset = 0;
-    for (const part of parts) {
-      result.set(part, offset);
-      offset += part.byteLength;
-    }
-    return result;
-  }
-  return new Uint8Array(value.valueBlock.valueHexView);
 }
 
 function requireField(
@@ -199,16 +177,6 @@ function requireField(
   const value = fields.get(type);
   if (!value) throw new Error("Missing App Attest receipt field");
   return value;
-}
-
-function pemToDer(pem: string): ArrayBuffer {
-  const base64 = pem
-    .replace("-----BEGIN CERTIFICATE-----", "")
-    .replace("-----END CERTIFICATE-----", "")
-    .replace(/\s/g, "");
-  return asArrayBuffer(
-    Uint8Array.from(atob(base64), (character) => character.charCodeAt(0)),
-  );
 }
 
 function base64ToBytes(value: string): Uint8Array {

@@ -4,6 +4,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-07-26",
   "workers_dev": true,
+  "services": [{ "binding": "APP_ATTEST", "service": "app-attest-development" }],
   "vars": {
     "APNS_ENVIRONMENT": "development",
     "APNS_KEY_ENVIRONMENT": "development",
@@ -72,6 +73,7 @@
     "production": {
       "name": "apnw-prod",
       "workers_dev": false,
+      "services": [{ "binding": "APP_ATTEST", "service": "app-attest" }],
       "routes": [
         {
           "pattern": "apnw.gateway-service.app",

@@ -1,17 +1,16 @@
+import { callShared, canonicalKeyID, spkiFromPem, SharedAppAttestUnavailable, SharedBuildNotAllowed, type SharedKey } from "./shared";
 import { DurableObject } from "cloudflare:workers";
 import { getApp, type AppConfig } from "../apps";
 import { encodeBase64Url } from "../auth";
 import { getProviderToken } from "../apns/jwt";
 import { applySchemaMigrations } from "../storage/schema";
 import type { Env } from "../types";
-import {
-  verifyAppAttestReceipt,
-  type AppAttestReceiptClaims,
-} from "./receipt";
+import { cachedReceiptExpired, verifyAppAttestReceipt } from "./receipt";
 import {
   AppAttestVerificationError,
-  verifyAssertion,
+  validateAssertionPolicy,
   verifyAttestation,
+  type VerifiedAttestation,
 } from "./verifier";
 import {
   PROVISIONING_SCHEMA,
@@ -20,10 +19,15 @@ import {
 } from "./schema";
 
 const CHALLENGE_TTL_MS = 5 * 60 * 1_000;
+const MAX_OUTSTANDING_CHALLENGES_PER_KEY = 8;
 export const MAX_OUTSTANDING_CHALLENGES_PER_SHARD = 512;
+
+class EnrollmentRequired extends Error {}
 
 export type ProvisioningFailure =
   | { ok: false; code: "invalid_attestation" }
+  | { ok: false; code: "enrollment_required" }
+  | { ok: false; code: "verification_unavailable" }
   | { ok: false; code: "rate_limited"; retryAfter: number };
 
 export type ChallengeResult =
@@ -32,11 +36,14 @@ export type ChallengeResult =
       challengeID: string;
       challenge: string;
       expiresIn: number;
+      registered: boolean;
+      buildPolicyId?: string;
     }
   | ProvisioningFailure;
 
 export type KeyRegistrationResult =
   | { ok: true; registered: boolean }
+  | { ok: false; code: "build_not_allowed"; buildPolicyId?: string }
   | ProvisioningFailure;
 
 export type ProvisionResult =
@@ -57,6 +64,9 @@ interface KeyRow extends Record<string, SqlStorageValue> {
   public_key_spki: string;
   assertion_counter: number;
   fraud_status: FraudStatus;
+  validation_category: number | null;
+  bundle_version: string | null;
+  fraud_receipt: string;
 }
 
 type FraudStatus = "accepted" | "blocked" | "error" | "pending";
@@ -71,6 +81,10 @@ interface FraudRow extends Record<string, SqlStorageValue> {
 }
 
 export class ProvisioningObject extends DurableObject<Env> {
+  // Keep the durable challenge live during the service call. A restarted
+  // object can reconcile with the shared Worker without a stranded lock.
+  private readonly enrollmentsInFlight = new Set<string>();
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.initializeSchema();
@@ -117,7 +131,6 @@ export class ProvisioningObject extends DurableObject<Env> {
     purpose: "key-attestation" | "channel-provision";
   }): Promise<ChallengeResult> {
     const keyReference = await appAttestKeyReference(input.keyID);
-    this.pruneChallenges();
     const shardLimit = this.takeRateLimit(
       "shard:challenge",
       10_000,
@@ -131,26 +144,8 @@ export class ProvisioningObject extends DurableObject<Env> {
       };
     }
     const now = Date.now();
-    const challengeCapacity = this.ctx.storage.sql
-      .exec<{ count: number; next_expiry: number | null }>(
-        `SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry
-         FROM challenges WHERE used_at IS NULL AND expires_at >= ?`,
-        now,
-      )
-      .one();
-    if (
-      (challengeCapacity?.count ?? 0) >=
-      MAX_OUTSTANDING_CHALLENGES_PER_SHARD
-    ) {
-      return {
-        ok: false,
-        code: "rate_limited",
-        retryAfter: Math.max(
-          1,
-          Math.ceil(((challengeCapacity?.next_expiry ?? now) - now) / 1_000),
-        ),
-      };
-    }
+    const capacity = this.challengeSlot(keyReference);
+    if (!capacity.ok) return capacity;
     const limit = this.takeRateLimit(
       `challenge:${keyReference}`,
       120,
@@ -164,33 +159,59 @@ export class ProvisioningObject extends DurableObject<Env> {
       };
     }
     const challengeID = crypto.randomUUID();
-    const challengeBytes = crypto.getRandomValues(new Uint8Array(32));
-    const challenge = encodeBase64Url(challengeBytes);
-    this.ctx.storage.sql.exec(
-      `DELETE FROM challenges WHERE key_id = ? AND used_at IS NULL
-       AND challenge_id NOT IN (
-         SELECT challenge_id FROM challenges WHERE key_id = ?
-           AND used_at IS NULL ORDER BY expires_at DESC LIMIT 7
-       )`,
-      keyReference,
-      keyReference,
-    );
-    this.ctx.storage.sql.exec(
-      `INSERT INTO challenges(
-        challenge_id, challenge, purpose, key_id, binding_digest, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?)`,
-      challengeID,
-      challenge,
-      input.purpose,
-      keyReference,
-      input.bindingDigest ?? null,
-      Date.now() + CHALLENGE_TTL_MS,
-    );
+    let remote: Record<string, unknown>;
+    let registered = false;
+    try {
+      remote = await callShared(this.env, input.appID, "challenge", {
+        keyId: canonicalKeyID(input.keyID), purpose: input.purpose === "key-attestation" ? "attestation" : "assertion",
+      });
+      if (typeof remote.challenge !== "string" || typeof remote.registered !== "boolean" ||
+          (remote.buildPolicyId !== undefined && typeof remote.buildPolicyId !== "string")) {
+        throw new SharedAppAttestUnavailable();
+      }
+      registered = remote.registered;
+      if (registered) {
+        const app = getApp(input.appID);
+        if (!app) throw new AppAttestVerificationError();
+        try {
+          await this.hydratePolicyKey(app, input.appID, input.keyID);
+        } catch (error) {
+          // The shared identity replaces its hardware key through the usual
+          // enrollment flow. A temporary lookup failure must retain that key.
+          if (!(error instanceof EnrollmentRequired)) throw error;
+          registered = false;
+        }
+      }
+    } catch (error) {
+      if (error instanceof AppAttestVerificationError) return { ok: false, code: "invalid_attestation" };
+      return { ok: false, code: "verification_unavailable" };
+    }
+    // The binding await may have filled the shard or started an enrollment.
+    // Recheck immediately before replacing a challenge, without another await.
+    const slot = this.challengeSlot(keyReference);
+    if (!slot.ok) return slot;
+    const challenge = encodeBase64Url(new TextEncoder().encode(remote.challenge as string));
+    this.ctx.storage.transactionSync(() => {
+      if (slot.evict) this.deleteChallenge(slot.evict);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO challenges(
+          challenge_id, challenge, purpose, key_id, binding_digest, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+        challengeID,
+        challenge,
+        input.purpose,
+        keyReference,
+        input.bindingDigest ?? null,
+        now + CHALLENGE_TTL_MS,
+      );
+    });
     return {
       ok: true,
       challengeID,
       challenge,
       expiresIn: CHALLENGE_TTL_MS / 1_000,
+      registered,
+      ...(typeof remote.buildPolicyId === "string" && { buildPolicyId: remote.buildPolicyId }),
     };
   }
 
@@ -226,85 +247,51 @@ export class ProvisioningObject extends DurableObject<Env> {
         retryAfter: limit.retryAfter,
       };
     }
-    const challenge = this.consumeChallenge(
+    const challenge = this.findChallenge(
       input.challengeID,
       "key-attestation",
       keyReference,
     );
     if (!challenge) return { ok: false, code: "invalid_attestation" };
+    if (this.enrollmentsInFlight.has(input.challengeID)) {
+      return { ok: false, code: "verification_unavailable" };
+    }
+    const existing = this.localKey(keyReference);
+    // Protect the original proof during the binding call and between retries.
+    // Neither a retry nor a registration check extends the original expiry.
+    this.ctx.storage.sql.exec(
+      "UPDATE challenges SET enrollment_pending = 1 WHERE challenge_id = ? AND enrollment_pending = 0",
+      input.challengeID,
+    );
+    this.enrollmentsInFlight.add(input.challengeID);
     try {
-      const clientDataHash = await sha256(decodeCanonicalBase64Url(challenge.challenge));
-      const verified = await verifyAttestation({
-        app: input.app,
-        appAttestEnvironment: this.env.APP_ATTEST_ENVIRONMENT,
-        attestation: input.attestation,
-        clientDataHash,
-        keyID: input.keyID,
-        rootCertificatePem: this.env.APP_ATTEST_ROOT_CERT_PEM,
-        teamID: this.env.APNS_TEAM_ID,
+      await callShared(this.env, input.appID, "attest", {
+        keyId: canonicalKeyID(input.keyID), challenge: new TextDecoder("utf-8", { fatal: true }).decode(decodeCanonicalBase64Url(challenge.challenge)),
+        attestation: bytesToBase64(input.attestation),
       });
-      const existing = this.ctx.storage.sql
-        .exec<KeyRow>(
-          "SELECT app_id, public_key_spki, assertion_counter FROM app_attest_keys WHERE key_id = ?",
-          keyReference,
-        )
-        .toArray()[0];
-      if (
-        existing &&
-        (existing.app_id !== input.appID ||
-          existing.public_key_spki !== verified.publicKeySpki)
-      ) {
-        return { ok: false, code: "invalid_attestation" };
+    } catch (error) {
+      if (error instanceof SharedAppAttestUnavailable) return { ok: false, code: "verification_unavailable" };
+      if (!(error instanceof AppAttestVerificationError)) throw error;
+      this.deleteChallenge(input.challengeID);
+      if (error instanceof SharedBuildNotAllowed) {
+        return { ok: false, code: "build_not_allowed", buildPolicyId: error.buildPolicyId };
       }
-      const initialReceipt = await verifyInitialReceipt({
-        app: input.app,
-        publicKeySpki: verified.publicKeySpki,
-        receipt: verified.receipt,
-        rootCertificatePem: this.env.APP_ATTEST_ROOT_CERT_PEM,
-        teamID: this.env.APNS_TEAM_ID,
-      });
-      if (initialReceipt.receiptType !== "ATTEST") {
-        return { ok: false, code: "invalid_attestation" };
-      }
-      const now = Date.now();
-      this.ctx.storage.sql.exec(
-        `INSERT INTO app_attest_keys(
-          key_id, app_id, public_key_spki, assertion_counter,
-          validation_category, bundle_version, fraud_receipt, fraud_status,
-          fraud_assessed_at, fraud_attempt_count, fraud_next_attempt_at,
-          fraud_risk_metric, created_at, last_used_at
-        ) VALUES (?, ?, ?, 0, ?, ?, ?, 'pending', NULL, 0, ?, NULL, ?, ?)
-        ON CONFLICT(key_id) DO UPDATE SET
-          last_used_at = excluded.last_used_at,
-          validation_category = excluded.validation_category,
-          bundle_version = excluded.bundle_version`,
-        keyReference,
-        input.appID,
-        verified.publicKeySpki,
-        verified.validationCategory ?? null,
-        verified.bundleVersion ?? null,
-        bytesToBase64(verified.receipt),
-        now,
-        now,
-        now,
-      );
-      // Exchange and verify the untrusted receipt immediately when Apple is
-      // available. Transient failures remain pending and are retried by alarm.
-      await this.assessFraud(keyReference);
-      const fraudStatus = this.ctx.storage.sql
-        .exec<{ fraud_status: FraudStatus }>(
-          "SELECT fraud_status FROM app_attest_keys WHERE key_id = ?",
-          keyReference,
-        )
-        .one()?.fraud_status;
-      if (!fraudStatus || !isProvisioningEligibleFraudStatus(fraudStatus)) {
-        return { ok: false, code: "invalid_attestation" };
-      }
+      return { ok: false, code: "invalid_attestation" };
+    } finally {
+      this.enrollmentsInFlight.delete(input.challengeID);
+    }
+
+    // The shared Worker has committed. A later policy lookup failure must
+    // be recovered via registration status, without resubmitting this proof.
+    this.deleteChallenge(input.challengeID);
+    try {
+      const key = await this.hydratePolicyKey(input.app, input.appID, input.keyID);
+      if (!key || !isProvisioningEligibleFraudStatus(key.fraud_status)) return { ok: false, code: "invalid_attestation" };
       return { ok: true, registered: !existing };
     } catch (error) {
-      if (error instanceof AppAttestVerificationError) {
-        return { ok: false, code: "invalid_attestation" };
-      }
+      if (error instanceof EnrollmentRequired) return { ok: false, code: "enrollment_required" };
+      if (error instanceof AppAttestVerificationError) return { ok: false, code: "invalid_attestation" };
+      if (error instanceof SharedAppAttestUnavailable) return { ok: false, code: "verification_unavailable" };
       throw error;
     }
   }
@@ -342,43 +329,33 @@ export class ProvisioningObject extends DurableObject<Env> {
         retryAfter: limit.retryAfter,
       };
     }
-    const challenge = this.consumeChallenge(
+    const challenge = this.findChallenge(
       input.challengeID,
       "channel-provision",
       keyReference,
       input.bindingDigest,
     );
-    if (!challenge) return { ok: false, code: "invalid_attestation" };
-    const key = this.ctx.storage.sql
-      .exec<KeyRow>(
-        `SELECT app_id, public_key_spki, assertion_counter, fraud_status
-         FROM app_attest_keys WHERE key_id = ?`,
-        keyReference,
-      )
-      .toArray()[0];
-    if (
-      !key ||
-      key.app_id !== input.appID ||
-      !isProvisioningEligibleFraudStatus(key.fraud_status)
-    ) {
+    if (!challenge || !this.deleteChallenge(input.challengeID)) {
       return { ok: false, code: "invalid_attestation" };
     }
     try {
-      const clientDataHash = await sha256(
-        concatBytes(
-          decodeCanonicalBase64Url(challenge.challenge),
-          hexToBytes(input.bindingDigest),
-        ),
-      );
-      const verified = await verifyAssertion({
-        app: input.app,
-        appAttestEnvironment: this.env.APP_ATTEST_ENVIRONMENT,
-        assertion: input.assertion,
-        clientDataHash,
-        previousCounter: key.assertion_counter,
-        publicKeySpki: key.public_key_spki,
-        teamID: this.env.APNS_TEAM_ID,
+      const key = await this.hydratePolicyKey(input.app, input.appID, input.keyID);
+      if (!key || key.app_id !== input.appID || !isProvisioningEligibleFraudStatus(key.fraud_status)) {
+        return { ok: false, code: "invalid_attestation" };
+      }
+      const verified = await validateAssertionPolicy({
+        app: input.app, appAttestEnvironment: this.env.APP_ATTEST_ENVIRONMENT,
+        assertion: input.assertion, previousCounter: key.assertion_counter, teamID: this.env.APNS_TEAM_ID,
       });
+      const payload = concatBytes(decodeCanonicalBase64Url(challenge.challenge), hexToBytes(input.bindingDigest));
+      const result = await callShared(this.env, input.appID, "verify", {
+        keyId: canonicalKeyID(input.keyID),
+        challenge: new TextDecoder("utf-8", { fatal: true }).decode(decodeCanonicalBase64Url(challenge.challenge)),
+        assertion: bytesToBase64(input.assertion), payloadBase64: bytesToBase64(payload),
+      });
+      if (result.appId !== input.appID || result.audience !== "apnw" || result.method !== "app_attest" ||
+        result.environment !== this.env.APP_ATTEST_ENVIRONMENT || result.appleAppId !== `${this.env.APNS_TEAM_ID}.${input.app.bundleID}` ||
+        result.signCount !== verified.counter) throw new SharedAppAttestUnavailable();
       const cursor = this.ctx.storage.sql.exec(
         `UPDATE app_attest_keys SET assertion_counter = ?,
           validation_category = ?, bundle_version = ?, last_used_at = ?
@@ -395,6 +372,8 @@ export class ProvisioningObject extends DurableObject<Env> {
       }
       return { ok: true, provisioned: true };
     } catch (error) {
+      if (error instanceof EnrollmentRequired) return { ok: false, code: "enrollment_required" };
+      if (error instanceof SharedAppAttestUnavailable) return { ok: false, code: "verification_unavailable" };
       if (error instanceof AppAttestVerificationError) {
         return { ok: false, code: "invalid_attestation" };
       }
@@ -402,9 +381,94 @@ export class ProvisioningObject extends DurableObject<Env> {
     }
   }
 
-  private consumeChallenge(
+  private localKey(keyReference: string): KeyRow | undefined {
+    return this.ctx.storage.sql.exec<KeyRow>(
+      `SELECT app_id, public_key_spki, assertion_counter, fraud_status, validation_category, bundle_version, fraud_receipt
+       FROM app_attest_keys WHERE key_id = ?`, keyReference,
+    ).toArray()[0];
+  }
+
+  private async sharedKey(appID: string, keyID: string): Promise<SharedKey | undefined> {
+    const remote = await callShared(this.env, appID, "key", { keyId: canonicalKeyID(keyID) });
+    const app = getApp(appID);
+    if (remote.ok !== true) return undefined;
+    if (!app || remote.appId !== appID || remote.audience !== "apnw" ||
+      remote.appleAppId !== `${this.env.APNS_TEAM_ID}.${app.bundleID}` ||
+      remote.environment !== this.env.APP_ATTEST_ENVIRONMENT || typeof remote.publicKey !== "string" ||
+      typeof remote.signCount !== "number" || !Number.isInteger(remote.signCount)) throw new AppAttestVerificationError();
+    return remote as unknown as SharedKey;
+  }
+
+  private async hydratePolicyKey(app: AppConfig, appID: string, keyID: string): Promise<KeyRow | undefined> {
+    const keyReference = await appAttestKeyReference(keyID);
+    const remote = await this.sharedKey(appID, keyID);
+    if (!remote) return undefined;
+    const existing = this.localKey(keyReference);
+    if (existing) {
+      if (existing.app_id !== appID || existing.public_key_spki !== spkiFromPem(remote.publicKey)) throw new AppAttestVerificationError();
+      // A known fraud denial stays blocked. For other keys, use the latest
+      // verified local receipt rather than the original shared enrollment.
+      let expired: boolean;
+      try { expired = cachedReceiptExpired(decodeFraudReceiptBase64(existing.fraud_receipt)); }
+      catch { throw new AppAttestVerificationError(); }
+      if (existing.fraud_status !== "blocked" && expired) throw new EnrollmentRequired();
+      return existing;
+    }
+    const evidence = remote.evidence;
+    if (!evidence || typeof evidence.attestation !== "string" || typeof evidence.client_data_hash !== "string" ||
+      typeof evidence.attested_at !== "number" || evidence.attested_at > Date.now() + 60_000) throw new AppAttestVerificationError();
+    const clientDataHash = decodeFraudReceiptBase64(evidence.client_data_hash);
+    const verified = await verifyAttestation({
+      app, appAttestEnvironment: this.env.APP_ATTEST_ENVIRONMENT,
+      attestation: decodeFraudReceiptBase64(evidence.attestation),
+      clientDataHash, keyID,
+      rootCertificatePem: this.env.APP_ATTEST_ROOT_CERT_PEM, teamID: this.env.APNS_TEAM_ID,
+      verificationTime: evidence.attested_at,
+    });
+    if (verified.publicKeySpki !== spkiFromPem(remote.publicKey)) throw new AppAttestVerificationError();
+    let expirationTime: number | undefined;
+    try {
+      ({ expirationTime } = await verifyAppAttestReceipt({
+        type: "ATTEST",
+        expectedAppID: remote.appleAppId,
+        expectedPublicKeySpki: verified.publicKeySpki,
+        environment: remote.environment,
+        receipt: verified.receipt,
+        verificationTime: evidence.attested_at,
+        clientDataHash,
+      }));
+    } catch {
+      throw new AppAttestVerificationError();
+    }
+    // Historical verification proves the original enrollment, but Apple may
+    // refuse to exchange its receipt after expiry. Do not cache an unusable key.
+    if (expirationTime !== undefined && expirationTime <= Date.now()) throw new EnrollmentRequired();
+    await this.cachePolicyKey(appID, keyReference, verified);
+    return this.localKey(keyReference);
+  }
+
+  private async cachePolicyKey(
+    appID: string,
+    keyReference: string,
+    verified: VerifiedAttestation,
+  ): Promise<void> {
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO app_attest_keys(
+        key_id, app_id, public_key_spki, assertion_counter, validation_category, bundle_version,
+        fraud_receipt, fraud_status, fraud_assessed_at, fraud_attempt_count, fraud_next_attempt_at,
+        fraud_risk_metric, created_at, last_used_at
+      ) VALUES (?, ?, ?, 0, ?, ?, ?, 'pending', NULL, 0, ?, NULL, ?, ?)
+      ON CONFLICT(key_id) DO NOTHING`,
+      keyReference, appID, verified.publicKeySpki, verified.validationCategory ?? null,
+      verified.bundleVersion ?? null, bytesToBase64(verified.receipt), now, now, now,
+    );
+    await this.assessFraud(keyReference);
+  }
+
+  private findChallenge(
     challengeID: string,
-    purpose: string,
+    purpose: "key-attestation" | "channel-provision",
     keyID: string,
     bindingDigest?: string,
   ): ChallengeRow | undefined {
@@ -426,11 +490,14 @@ export class ProvisioningObject extends DurableObject<Env> {
     ) {
       return undefined;
     }
-    const update = sql.exec(
+    return row;
+  }
+
+  private deleteChallenge(challengeID: string): boolean {
+    return this.ctx.storage.sql.exec(
       "DELETE FROM challenges WHERE challenge_id = ? AND used_at IS NULL",
       challengeID,
-    );
-    return update.rowsWritten === 1 ? row : undefined;
+    ).rowsWritten === 1;
   }
 
   private takeRateLimit(
@@ -469,15 +536,38 @@ export class ProvisioningObject extends DurableObject<Env> {
     return { allowed: true };
   }
 
-  private pruneChallenges(): void {
-    this.ctx.storage.sql.exec(
-      "DELETE FROM challenges WHERE expires_at < ?",
-      Date.now(),
-    );
-    this.ctx.storage.sql.exec(
-      "DELETE FROM rate_limits WHERE window_started_at < ?",
-      Date.now() - 10 * 60 * 1_000,
-    );
+  private challengeSlot(keyReference: string):
+    | { ok: true; evict?: string }
+    | { ok: false; code: "rate_limited"; retryAfter: number } {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM challenges WHERE expires_at <= ?", now);
+    sql.exec("DELETE FROM rate_limits WHERE window_started_at < ?", now - 10 * 60 * 1_000);
+    const full = (expiry: number) => ({
+      ok: false as const,
+      code: "rate_limited" as const,
+      retryAfter: Math.max(1, Math.ceil((expiry - now) / 1_000)),
+    });
+    const shard = sql.exec<{ count: number; next_expiry: number | null }>(
+      "SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry FROM challenges WHERE used_at IS NULL",
+    ).one();
+    if (shard.count >= MAX_OUTSTANDING_CHALLENGES_PER_SHARD) {
+      return full(shard.next_expiry ?? now);
+    }
+    if (shard.count < MAX_OUTSTANDING_CHALLENGES_PER_KEY) return { ok: true };
+
+    // Keep submitted enrollments first, then the newest unused challenges.
+    // If even the last slot is protected, wait for the earliest expiry.
+    const last = sql.exec<{ challenge_id: string; enrollment_pending: number; expires_at: number }>(
+      `SELECT challenge_id, enrollment_pending, expires_at FROM challenges
+       WHERE key_id = ? AND used_at IS NULL
+       ORDER BY enrollment_pending DESC, expires_at DESC, rowid DESC LIMIT 1 OFFSET ?`,
+      keyReference,
+      MAX_OUTSTANDING_CHALLENGES_PER_KEY - 1,
+    ).toArray()[0];
+    if (!last) return { ok: true };
+    if (last.enrollment_pending) return full(last.expires_at);
+    return { ok: true, evict: last.challenge_id };
   }
 
   async alarm(): Promise<void> {
@@ -583,12 +673,9 @@ export class ProvisioningObject extends DurableObject<Env> {
         expectedAppID: `${this.env.APNS_TEAM_ID}.${app.bundleID}`,
         expectedPublicKeySpki: row.public_key_spki,
         receipt: updatedReceipt,
-        requireRiskMetric: true,
-        rootCertificatePem: this.env.APP_ATTEST_ROOT_CERT_PEM,
+        type: "RECEIPT",
+        environment: this.env.APP_ATTEST_ENVIRONMENT,
       });
-      if (claims.receiptType !== "RECEIPT") {
-        throw new Error("Invalid refreshed App Attest receipt");
-      }
       const status =
         claims.riskMetric! > app.appAttest.maxFraudRiskMetric
           ? "blocked"
@@ -673,34 +760,8 @@ export function fraudStatusForHttpFailure(status: number): FraudStatus {
   return status === 429 || status >= 500 ? "pending" : "error";
 }
 
-async function verifyInitialReceipt(input: {
-  app: AppConfig;
-  publicKeySpki: string;
-  receipt: Uint8Array;
-  rootCertificatePem: string;
-  teamID: string;
-}): Promise<AppAttestReceiptClaims> {
-  try {
-    return await verifyAppAttestReceipt({
-      expectedAppID: `${input.teamID}.${input.app.bundleID}`,
-      expectedPublicKeySpki: input.publicKeySpki,
-      receipt: input.receipt,
-      requireRiskMetric: false,
-      rootCertificatePem: input.rootCertificatePem,
-    });
-  } catch {
-    throw new AppAttestVerificationError();
-  }
-}
-
-async function sha256(value: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(
-    await crypto.subtle.digest("SHA-256", value.slice().buffer as ArrayBuffer),
-  );
-}
-
 function decodeCanonicalBase64Url(value: string): Uint8Array {
-  const normalized = value.replace(/-/g, "+").replace(/_/g, "/") + "=";
+  const normalized = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
   return Uint8Array.from(atob(normalized), (character) => character.charCodeAt(0));
 }
 
@@ -725,8 +786,10 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-export function fraudReceiptRequestBody(value: string): ArrayBuffer {
-  return decodeFraudReceiptBase64(value).slice().buffer as ArrayBuffer;
+// Apple's attestationData endpoint expects the complete base64 string.
+export function fraudReceiptRequestBody(value: string): string {
+  decodeFraudReceiptBase64(value);
+  return value;
 }
 
 function decodeFraudReceiptBase64(value: string): Uint8Array {
