@@ -126,7 +126,8 @@ describe("channel delivery state", () => {
     if (!result.ok) return;
     expect(result.mode).toBe("queued");
     expect(result.pendingBatchIDs).toEqual([0, 1, 2]);
-  });
+    // This exercises 205 real SQLite-backed RPC registrations on shared CI hosts.
+  }, 15_000);
 
   it("deletes a 410 token only when the invalidation timestamp covers the same version", async () => {
     const stub = await provisionedChannel();
