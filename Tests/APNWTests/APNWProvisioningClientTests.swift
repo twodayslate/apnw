@@ -77,13 +77,14 @@ private actor Backend {
                 .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
             data = try JSONSerialization.data(withJSONObject: [
                 "challengeID": id, "challenge": challenge, "registered": registered.contains(keyId),
-                "buildPolicyId": denyBuild ? "strict" : "default",
+                // The verifier switches to strict after issuing the first challenge.
+                "buildPolicyId": denyBuild && count > 1 ? "strict" : "default",
             ])
         } else if url.path.hasSuffix("/app-attest/keys") {
             XCTAssertEqual(challengeIDs[try XCTUnwrap(body["challengeID"])], "attest_key")
             if denyBuild {
                 status = 403
-                data = Data(#"{"error":{"code":"build_not_allowed","message":"App build not allowed"}}"#.utf8)
+                data = Data(#"{"error":{"code":"build_not_allowed","message":"App build not allowed","buildPolicyId":"strict"}}"#.utf8)
             } else if enrollmentUnavailable {
                 enrollmentUnavailable = false
                 status = 503
@@ -183,6 +184,8 @@ final class APNWProvisioningClientTests: XCTestCase {
         XCTAssertEqual(requests.filter { $0.url?.path.hasSuffix("/app-attest/keys") == true }.count, 1)
         XCTAssertFalse(requests.contains { $0.url?.path.hasSuffix("/channel") == true })
 
+        let persisted = await store.keys.values.first
+        XCTAssertEqual(persisted?.rejectedPolicyId, "strict")
         await backend.setBuildDenied(false)
         let updated = try client(identity(device, store: store), backend)
         _ = try await updated.provision(channelCapability: channel, administratorCapability: administrator)

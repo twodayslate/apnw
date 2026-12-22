@@ -79,10 +79,11 @@ overlapping attempt. A successful enrollment or definitive rejection consumes
 the challenge. This retry procedure applies only to enrollment.
 
 When the shared Worker verifies the proof but excludes the build, APNW returns
-HTTP `403` with `error.code` set to `build_not_allowed`. Discard the consumed
-proof and persist the denial. Check registration on later requests and wait for
-an app, OS or `buildPolicyId` change before generating a new key. Invalid
-enrollment evidence still receives an opaque `404`.
+HTTP `403` with `error.code` set to `build_not_allowed` and the rejecting revision
+in `error.buildPolicyId`. Policy can change after challenge issuance. Discard
+the consumed proof and associate the denial with the installation that generated
+it. Compare the revision on the denial to future challenges. Older Workers may
+omit the revision. Invalid enrollment evidence still receives an opaque `404`.
 
 Registration checks preserve pending enrollment challenges without extending
 their expiry. Each key can have eight outstanding challenges. If all eight

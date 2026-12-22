@@ -731,9 +731,15 @@ function mutationFailure(result: {
 function provisioningFailure(result: {
   ok: false;
   code: "invalid_attestation" | "build_not_allowed" | "rate_limited" | "verification_unavailable";
+  buildPolicyId?: string;
   retryAfter?: number;
 }): Completed {
-  if (result.code === "build_not_allowed") return error(403, "build_not_allowed", "App build not allowed", "attestation_rejected");
+  if (result.code === "build_not_allowed") {
+    return {
+      response: json({ error: { code: result.code, message: "App build not allowed", buildPolicyId: result.buildPolicyId } }, 403),
+      details: { outcome: "attestation_rejected", httpStatus: 403 },
+    };
+  }
   if (result.code === "verification_unavailable") return error(503, "unavailable", "Service unavailable", "attestation_unavailable");
   return result.code === "rate_limited"
     ? error(

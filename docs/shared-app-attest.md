@@ -12,9 +12,9 @@ the private verification endpoints.
 
 Apply the shared Worker's D1 migrations through `0003_verified_receipts.sql`
 and deploy the shared Worker before deploying APNW. The integration tests
-and Swift package use the same [`b684dcb`](https://github.com/twodayslate/app-attest/commit/b684dcbc19d9a0c6827bfedfa07c3bd6b71d62c9)
+and Swift package use the same [`e8400e6`](https://github.com/twodayslate/app-attest/commit/e8400e697809cb153820c807990048916fc166bf)
 revision as Gateway. Use that revision or a compatible successor with atomic
-enrollment and distinct build denials. Deploy both public adapters before
+enrollment and policy revisions on build denials. Deploy both public adapters before
 requiring build extensions or adding an allowlist.
 
 Use separate development and production Workers/databases. The checked-in APNW

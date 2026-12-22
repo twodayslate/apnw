@@ -124,14 +124,16 @@ test("APNW preserves verified build denials and consumes the local enrollment ch
     if (new URL(request.url).pathname === "/v1/challenge") {
       return Response.json({ ok: true, registered: false, challenge: crypto.randomUUID(), buildPolicyId: "policy-1" });
     }
-    return Response.json({ ok: false, code: "build_not_allowed" }, { status: 403 });
+    return Response.json({ ok: false, code: "build_not_allowed", buildPolicyId: "policy-2" }, { status: 403 });
   };
   await withWorkers(async (mf, f, _db, stub) => {
     const { buildPolicyId, challengeID, submit } = await enrollment(mf, f);
     assert.equal(buildPolicyId, "policy-1");
     const response = await submit();
     assert.equal(response.status, 403);
-    assert.equal((await response.json()).error.code, "build_not_allowed");
+    const { error } = await response.json();
+    assert.equal(error.code, "build_not_allowed");
+    assert.equal(error.buildPolicyId, "policy-2");
     assert.equal(await stub.hasChallenge(challengeID), false);
     assert.equal((await submit()).status, 404);
   }, { binding });

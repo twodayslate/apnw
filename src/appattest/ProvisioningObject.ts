@@ -40,7 +40,7 @@ export type ChallengeResult =
 
 export type KeyRegistrationResult =
   | { ok: true; registered: boolean }
-  | { ok: false; code: "build_not_allowed" }
+  | { ok: false; code: "build_not_allowed"; buildPolicyId?: string }
   | ProvisioningFailure;
 
 export type ProvisionResult =
@@ -255,7 +255,9 @@ export class ProvisioningObject extends DurableObject<Env> {
       if (error instanceof SharedAppAttestUnavailable) return { ok: false, code: "verification_unavailable" };
       if (!(error instanceof AppAttestVerificationError)) throw error;
       this.deleteChallenge(input.challengeID);
-      if (error instanceof SharedBuildNotAllowed) return { ok: false, code: "build_not_allowed" };
+      if (error instanceof SharedBuildNotAllowed) {
+        return { ok: false, code: "build_not_allowed", buildPolicyId: error.buildPolicyId };
+      }
       return { ok: false, code: "invalid_attestation" };
     } finally {
       this.enrollmentsInFlight.delete(input.challengeID);

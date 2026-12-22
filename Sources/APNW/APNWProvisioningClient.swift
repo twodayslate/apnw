@@ -120,6 +120,10 @@ public actor APNWProvisioningClient {
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let error = object?["error"] as? [String: Any]
             let code = error?["code"] as? String ?? object?["code"] as? String
+            if resource == "app-attest/keys", http.statusCode == 403, code == "build_not_allowed" {
+                let revision = error?["buildPolicyId"] as? String ?? object?["buildPolicyId"] as? String
+                throw AppAttestBuildRejection(buildPolicyId: revision)
+            }
             throw AppAttestError.server(status: http.statusCode, code: code)
         }
         return (data, response)
