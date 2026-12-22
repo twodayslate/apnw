@@ -1,11 +1,11 @@
 {
   "pins" : [
     {
-      "identity" : "app-attest",
+      "identity" : "gateway-swift",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/twodayslate/app-attest.git",
+      "location" : "https://github.com/twodayslate/gateway-swift.git",
       "state" : {
-        "revision" : "a29db8c8a8a06ec63a74ac73e66a31564d7f5254"
+        "revision" : "c163de8cb8fd45a33b0c4191647542e7b05aee1e"
       }
     }
   ],

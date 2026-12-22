@@ -23,7 +23,8 @@ notifications, or plaintext CloudKit fields.
 ## App Attest lifecycle
 
 Use the `APNW` Swift package's `APNWProvisioningClient` with a persistent
-`AppAttestIdentity`. Pass that same identity to `GatewayClient` when both
+`SwiftGateway.AppAttestIdentity`, included through APNW's SwiftGateway dependency.
+Pass that same identity to `GatewayClient` when both
 services use the shared backend. This enrolls once and serializes signed sends
 across services. See [shared setup and Swift example](shared-app-attest.md).
 

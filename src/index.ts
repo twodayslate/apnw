@@ -265,6 +265,8 @@ async function route(
         challenge: result.challenge,
         expiresIn: result.expiresIn,
         registered: result.registered,
+        keyStatus: result.keyStatus,
+        serviceStatus: result.serviceStatus,
         buildPolicyId: result.buildPolicyId,
       },
       { outcome: "challenge_issued", httpStatus: 201 },
@@ -732,12 +734,13 @@ function provisioningFailure(result: {
   ok: false;
   code: "invalid_attestation" | "build_not_allowed" | "rate_limited" | "verification_unavailable" | "enrollment_required";
   buildPolicyId?: string;
+  registered?: boolean;
   retryAfter?: number;
 }): Completed {
   if (result.code === "enrollment_required") return error(409, "enrollment_required", "Fresh app enrollment required", "attestation_rejected");
   if (result.code === "build_not_allowed") {
     return {
-      response: json({ error: { code: result.code, message: "App build not allowed", buildPolicyId: result.buildPolicyId } }, 403),
+      response: json({ error: { code: result.code, message: "App build not allowed", buildPolicyId: result.buildPolicyId, registered: result.registered } }, 403),
       details: { outcome: "attestation_rejected", httpStatus: 403 },
     };
   }

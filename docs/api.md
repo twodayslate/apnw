@@ -51,14 +51,16 @@ Content-Type: application/json
 
 3. Decode the returned unpadded-base64url `challenge` and calculate
    `SHA256(challengeBytes)`.
-   The response includes `challengeID`, `challenge`, `expiresIn: 300`, and
-   `registered`, plus an optional opaque `buildPolicyId` for enrollment.
-   If `registered` is true, reuse the enrollment and skip directly
-   to provisioning with a fresh `provision_channel` challenge.
-   For a previously confirmed enrollment, `registered: false` requires a new
-   hardware key and enrollment. APNW requests this when the latest available
-   verified fraud receipt has expired. The shared Swift identity handles the
-   replacement and persists it for both gateway and APNW.
+   The response includes `challengeID`, `challenge`, `expiresIn: 300`,
+   `registered`, `keyStatus` when supplied by the shared Worker, and
+   `serviceStatus`. Registration reports the shared key record. A registered
+   usable key skips enrollment and proceeds to provisioning. A revoked key
+   remains registered and cannot provision.
+   `serviceStatus: "receipt_expired"` reports a receipt renewal requirement
+   without changing registration. Swift throws `enrollmentRenewalRequired`.
+   Explicitly call `identity.resetEnrollment()` to enroll one shared replacement
+   when recovery requires fresh evidence. Gateway can continue using the
+   existing key until that reset. An unknown shared key requires enrollment.
 4. Pass that digest to `attestKey(_:clientDataHash:)`.
 5. Submit:
 

@@ -26,6 +26,7 @@ class EnrollmentRequired extends Error {}
 
 export type ProvisioningFailure =
   | { ok: false; code: "invalid_attestation" }
+  | { ok: false; code: "build_not_allowed"; buildPolicyId?: string; registered?: boolean }
   | { ok: false; code: "enrollment_required" }
   | { ok: false; code: "verification_unavailable" }
   | { ok: false; code: "rate_limited"; retryAfter: number };
@@ -37,13 +38,14 @@ export type ChallengeResult =
       challenge: string;
       expiresIn: number;
       registered: boolean;
+      keyStatus?: string;
+      serviceStatus: "ready" | "receipt_expired";
       buildPolicyId?: string;
     }
   | ProvisioningFailure;
 
 export type KeyRegistrationResult =
   | { ok: true; registered: boolean }
-  | { ok: false; code: "build_not_allowed"; buildPolicyId?: string }
   | ProvisioningFailure;
 
 export type ProvisionResult =
@@ -161,12 +163,14 @@ export class ProvisioningObject extends DurableObject<Env> {
     const challengeID = crypto.randomUUID();
     let remote: Record<string, unknown>;
     let registered = false;
+    let serviceStatus: "ready" | "receipt_expired" = "ready";
     try {
       remote = await callShared(this.env, input.appID, "challenge", {
         keyId: canonicalKeyID(input.keyID), purpose: input.purpose === "key-attestation" ? "attestation" : "assertion",
       });
       if (typeof remote.challenge !== "string" || typeof remote.registered !== "boolean" ||
-          (remote.buildPolicyId !== undefined && typeof remote.buildPolicyId !== "string")) {
+          (remote.buildPolicyId !== undefined && typeof remote.buildPolicyId !== "string") ||
+          (remote.keyStatus !== undefined && !["unknown", "registered", "revoked"].includes(remote.keyStatus as string))) {
         throw new SharedAppAttestUnavailable();
       }
       registered = remote.registered;
@@ -176,10 +180,9 @@ export class ProvisioningObject extends DurableObject<Env> {
         try {
           await this.hydratePolicyKey(app, input.appID, input.keyID);
         } catch (error) {
-          // The shared identity replaces its hardware key through the usual
-          // enrollment flow. A temporary lookup failure must retain that key.
+          // Service receipt freshness is independent of shared registration.
           if (!(error instanceof EnrollmentRequired)) throw error;
-          registered = false;
+          serviceStatus = "receipt_expired";
         }
       }
     } catch (error) {
@@ -211,6 +214,8 @@ export class ProvisioningObject extends DurableObject<Env> {
       challenge,
       expiresIn: CHALLENGE_TTL_MS / 1_000,
       registered,
+      ...(remote.keyStatus !== undefined && { keyStatus: remote.keyStatus as string }),
+      serviceStatus,
       ...(typeof remote.buildPolicyId === "string" && { buildPolicyId: remote.buildPolicyId }),
     };
   }
@@ -274,7 +279,7 @@ export class ProvisioningObject extends DurableObject<Env> {
       if (!(error instanceof AppAttestVerificationError)) throw error;
       this.deleteChallenge(input.challengeID);
       if (error instanceof SharedBuildNotAllowed) {
-        return { ok: false, code: "build_not_allowed", buildPolicyId: error.buildPolicyId };
+        return { ok: false, code: "build_not_allowed", buildPolicyId: error.buildPolicyId, registered: error.registered };
       }
       return { ok: false, code: "invalid_attestation" };
     } finally {
@@ -373,6 +378,9 @@ export class ProvisioningObject extends DurableObject<Env> {
       return { ok: true, provisioned: true };
     } catch (error) {
       if (error instanceof EnrollmentRequired) return { ok: false, code: "enrollment_required" };
+      if (error instanceof SharedBuildNotAllowed) return {
+        ok: false, code: "build_not_allowed", buildPolicyId: error.buildPolicyId, registered: error.registered,
+      };
       if (error instanceof SharedAppAttestUnavailable) return { ok: false, code: "verification_unavailable" };
       if (error instanceof AppAttestVerificationError) {
         return { ok: false, code: "invalid_attestation" };
@@ -424,6 +432,7 @@ export class ProvisioningObject extends DurableObject<Env> {
       clientDataHash, keyID,
       rootCertificatePem: this.env.APP_ATTEST_ROOT_CERT_PEM, teamID: this.env.APNS_TEAM_ID,
       verificationTime: evidence.attested_at,
+      enforceBuildPolicy: false,
     });
     if (verified.publicKeySpki !== spkiFromPem(remote.publicKey)) throw new AppAttestVerificationError();
     let expirationTime: number | undefined;

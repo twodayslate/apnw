@@ -78,15 +78,17 @@ private actor Backend {
             let challenge = Data("apnw-challenge-\(count)".utf8).base64EncodedString()
                 .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
             data = try JSONSerialization.data(withJSONObject: [
-                "challengeID": id, "challenge": challenge, "registered": registered.contains(keyId) && !expiredReceipts.contains(keyId),
+                "challengeID": id, "challenge": challenge, "registered": registered.contains(keyId),
+                "serviceStatus": expiredReceipts.contains(keyId) ? "receipt_expired" : "ready",
                 // The verifier switches to strict after issuing the first challenge.
                 "buildPolicyId": denyBuild && count > 1 ? "strict" : "default",
             ])
         } else if url.path.hasSuffix("/app-attest/keys") {
             XCTAssertEqual(challengeIDs[try XCTUnwrap(body["challengeID"])], "attest_key")
             if denyBuild {
+                registered.insert(keyId)
                 status = 403
-                data = Data(#"{"error":{"code":"build_not_allowed","message":"App build not allowed","buildPolicyId":"strict"}}"#.utf8)
+                data = Data(#"{"error":{"code":"build_not_allowed","message":"App build not allowed","buildPolicyId":"strict","registered":true}}"#.utf8)
             } else if enrollmentUnavailable {
                 enrollmentUnavailable = false
                 status = 503
@@ -99,6 +101,7 @@ private actor Backend {
             XCTAssertEqual(request.httpMethod, "PUT")
             XCTAssertEqual(challengeIDs[try XCTUnwrap(body["challengeID"])], "provision_channel")
             XCTAssertTrue(registered.contains(keyId))
+            if denyBuild { status = 403 }
             try await sending()
             if failProvision { failProvision = false; throw URLError(.networkConnectionLost) }
         } else { XCTFail("Unexpected route \(url.path)") }
@@ -168,48 +171,56 @@ final class APNWProvisioningClientTests: XCTestCase {
         XCTAssertEqual(concurrency, 1)
     }
 
-    func testExpiredAPNWReceiptReplacesSharedIdentityOnceAndGatewayReusesIt() async throws {
+    func testExpiredAPNWReceiptRetainsSharedIdentityUntilExplicitRenewal() async throws {
         let device = Device(), backend = Backend(), store = MemoryStore()
         let identity = try identity(device, store: store)
         let endpoint = gateway(backend)
         let original = try await identity.withAssertion(using: endpoint, payload: { Data($0.utf8) }, send: { try await backend.gatewaySend($0) })
         await backend.expireReceipt(original)
         let apnw = try client(identity, backend)
+        do {
+            _ = try await apnw.provision(channelCapability: channel, administratorCapability: administrator)
+            XCTFail("Expected an explicit receipt renewal requirement")
+        } catch let error as AppAttestError { XCTAssertEqual(error, .enrollmentRenewalRequired) }
+        let retained = try await identity.withAssertion(using: endpoint, payload: { Data($0.utf8) }, send: { try await backend.gatewaySend($0) })
+        XCTAssertEqual(retained, original)
+        let beforeRenewal = await device.counts()
+        XCTAssertEqual(beforeRenewal, [1, 1, 2])
+        try await identity.resetEnrollment()
         _ = try await apnw.provision(channelCapability: channel, administratorCapability: administrator)
         let relaunched = try self.identity(device, store: store)
         let replacement = try await relaunched.withAssertion(using: endpoint, payload: { Data($0.utf8) }, send: { try await backend.gatewaySend($0) })
         XCTAssertNotEqual(original, replacement)
         let counts = await device.counts(), requests = await backend.recorded(), gatewayEnrollments = await backend.enrollmentCount()
-        XCTAssertEqual(counts, [2, 2, 3])
+        XCTAssertEqual(counts, [2, 2, 4])
         XCTAssertEqual(requests.filter { $0.url?.path.hasSuffix("/app-attest/keys") == true }.count, 1)
         XCTAssertEqual(gatewayEnrollments, 1)
     }
 
-    func testNestedBuildDenialSurvivesRelaunchUntilPolicyChanges() async throws {
+    func testNestedBuildDenialRetainsEnrollmentAcrossRelaunchAndPolicyChanges() async throws {
         let device = Device(), backend = Backend(), store = MemoryStore()
         await backend.setBuildDenied(true)
         for _ in 0..<3 {
             let apnw = try client(identity(device, store: store), backend)
             do {
-                _ = try await apnw.provision(channelCapability: channel, administratorCapability: administrator)
-                XCTFail("Expected a build policy denial")
+                let (_, response) = try await apnw.provision(channelCapability: channel, administratorCapability: administrator)
+                XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 403)
             } catch AppAttestError.server(let status, let code) {
                 XCTAssertEqual(status, 403)
                 XCTAssertEqual(code, "build_not_allowed")
             }
         }
         let counts = await device.counts(), requests = await backend.recorded()
-        XCTAssertEqual(counts, [1, 1, 0])
+        XCTAssertEqual(counts, [1, 1, 3])
         XCTAssertEqual(requests.filter { $0.url?.path.hasSuffix("/app-attest/keys") == true }.count, 1)
-        XCTAssertFalse(requests.contains { $0.url?.path.hasSuffix("/channel") == true })
 
         let persisted = await store.keys.values.first
-        XCTAssertEqual(persisted?.rejectedPolicyId, "strict")
+        XCTAssertEqual(persisted?.registered, true)
         await backend.setBuildDenied(false)
         let updated = try client(identity(device, store: store), backend)
         _ = try await updated.provision(channelCapability: channel, administratorCapability: administrator)
         let recovered = await device.counts()
-        XCTAssertEqual(recovered, [2, 2, 1])
+        XCTAssertEqual(recovered, [1, 1, 4])
     }
 
     func testLostEnrollmentResponseRetainsItsHardwareKey() async throws {

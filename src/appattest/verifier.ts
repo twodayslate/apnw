@@ -66,6 +66,8 @@ export async function verifyAttestation(input: {
   teamID: string;
   /** Trusted shared-service enrollment timestamp for historical certificate validation. */
   verificationTime?: number;
+  /** Historical enrollment proves identity. Current assertions determine service policy. */
+  enforceBuildPolicy?: boolean;
 }): Promise<VerifiedAttestation> {
   try {
     const envelope = requireMap(decodeOne(input.attestation));
@@ -120,7 +122,7 @@ export async function verifyAttestation(input: {
       leaf,
       input.keyID,
     );
-    const signals = validateExtensions(parsed.extensions, input.app, input.appAttestEnvironment, "attestation");
+    const signals = validateExtensions(parsed.extensions, input.app, input.appAttestEnvironment, "attestation", input.enforceBuildPolicy !== false);
     const publicKey = await leaf.publicKey.export(
       { name: "ECDSA", namedCurve: "P-256" },
       ["verify"],
@@ -334,9 +336,10 @@ function validateExtensions(
   app: AppConfig,
   environment: AppAttestEnvironment,
   kind: "attestation" | "assertion",
+  enforcePolicy = true,
 ): { validationCategory?: number; bundleVersion?: string } {
   if (!extensions) {
-    if (app.appAttest.extensionPolicy === "required") throw new Error("extensions");
+    if (enforcePolicy && app.appAttest.extensionPolicy === "required") throw new Error("extensions");
     return {};
   }
   const property = (name: string, alias: string): unknown => {
@@ -367,9 +370,9 @@ function validateExtensions(
   }
   if (
     typeof bundleVersion !== "string" || bundleVersion.trim().length === 0 ||
-    !app.appAttest.allowedValidationCategories[environment].includes(
+    (enforcePolicy && !app.appAttest.allowedValidationCategories[environment].includes(
       validationCategory,
-    )
+    ))
   ) {
     throw new Error("distribution policy");
   }

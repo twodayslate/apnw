@@ -4,9 +4,9 @@ import PackageDescription
 let package = Package(
     name: "APNW",
     products: [.library(name: "APNW", targets: ["APNW"])],
-    dependencies: [.package(url: "https://github.com/twodayslate/app-attest.git", revision: "a29db8c8a8a06ec63a74ac73e66a31564d7f5254")],
+    dependencies: [.package(url: "https://github.com/twodayslate/gateway-swift.git", revision: "c163de8cb8fd45a33b0c4191647542e7b05aee1e")],
     targets: [
-        .target(name: "APNW", dependencies: [.product(name: "AppAttest", package: "app-attest")]),
+        .target(name: "APNW", dependencies: [.product(name: "SwiftGateway", package: "gateway-swift")]),
         .testTarget(name: "APNWTests", dependencies: ["APNW"], path: "Tests/APNWTests"),
     ]
 )

@@ -3,7 +3,7 @@ import { AppAttestVerificationError } from "./verifier";
 
 export class SharedAppAttestUnavailable extends Error {}
 export class SharedBuildNotAllowed extends AppAttestVerificationError {
-  constructor(readonly buildPolicyId?: string) { super(); }
+  constructor(readonly buildPolicyId?: string, readonly registered = false) { super(); }
 }
 
 export interface SharedKey {
@@ -36,8 +36,8 @@ export async function callShared(
     }
   } catch { throw new SharedAppAttestUnavailable(); }
   if (!response.ok) {
-    if (operation === "attest" && response.status === 403 && result.code === "build_not_allowed") {
-      throw new SharedBuildNotAllowed(typeof result.buildPolicyId === "string" ? result.buildPolicyId : undefined);
+    if (response.status === 403 && result.code === "build_not_allowed") {
+      throw new SharedBuildNotAllowed(typeof result.buildPolicyId === "string" ? result.buildPolicyId : undefined, result.registered === true);
     }
     if (operation === "key" && result.code === "unknown_key") return result;
     throw new AppAttestVerificationError();
