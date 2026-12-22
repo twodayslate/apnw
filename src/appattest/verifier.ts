@@ -62,6 +62,8 @@ export async function verifyAttestation(input: {
   keyID: string;
   rootCertificatePem: string;
   teamID: string;
+  /** Trusted shared-service enrollment timestamp for historical certificate validation. */
+  verificationTime?: number;
 }): Promise<VerifiedAttestation> {
   try {
     const envelope = decodeOne(input.attestation);
@@ -80,7 +82,7 @@ export async function verifyAttestation(input: {
       (value) => new X509Certificate(asArrayBuffer(requireBytes(value))),
     );
     const root = new X509Certificate(input.rootCertificatePem);
-    await verifyCertificateChain(certificates, root);
+    await verifyCertificateChain(certificates, root, input.verificationTime);
     const leaf = certificates[0];
     if (!leaf) throw new Error("leaf");
     const leafConstraints = leaf.getExtension(BasicConstraintsExtension);
@@ -193,6 +195,24 @@ export async function verifyAssertion(input: {
   }
 }
 
+/** Validates APNW-specific authenticator policy; the shared Worker verifies the signature and global counter. */
+export async function validateAssertionPolicy(input: {
+  app: AppConfig;
+  appAttestEnvironment: AppAttestEnvironment;
+  assertion: Uint8Array;
+  previousCounter: number;
+  teamID: string;
+}): Promise<VerifiedAssertion> {
+  try {
+    const envelope = requireMap(decodeOne(input.assertion));
+    assertAllowedMapKeys(envelope, ["signature", "authenticatorData"]);
+    requireBytes(getMapValue(envelope, "signature"));
+    const parsed = await parseAssertionAuthenticatorData(requireBytes(getMapValue(envelope, "authenticatorData")), input.teamID, input.app.bundleID);
+    if (parsed.counter <= input.previousCounter || parsed.counter === 0) throw new Error("counter");
+    return { counter: parsed.counter, ...validateExtensions(parsed.extensions, input.app, input.appAttestEnvironment) };
+  } catch { throw new AppAttestVerificationError(); }
+}
+
 async function parseAttestationAuthenticatorData(
   authData: Uint8Array,
   teamID: string,
@@ -287,8 +307,9 @@ async function verifyRpID(
 async function verifyCertificateChain(
   certificates: X509Certificate[],
   root: X509Certificate,
+  verificationTime = Date.now(),
 ): Promise<void> {
-  const now = Date.now();
+  const now = verificationTime;
   for (const certificate of [...certificates, root]) {
     if (
       certificate.notBefore.getTime() >= now ||
@@ -303,7 +324,7 @@ async function verifyCertificateChain(
     if (!certificate || !issuer || certificate.issuer !== issuer.subject) {
       throw new Error("certificate chain");
     }
-    if (!(await certificate.verify({ publicKey: issuer }))) {
+    if (!(await certificate.verify({ publicKey: issuer, date: new Date(now) }))) {
       throw new Error("certificate signature");
     }
     if (index > 0) {

@@ -18,6 +18,10 @@ TestFlight and App Store builds use production APNs and production App Attest.
 
 ## Cloudflare resources
 
+Deploy the private shared App Attest Worker and apply all of its D1 migrations
+first. Configure the app's `apnw` audience. See
+[shared App Attest setup](shared-app-attest.md).
+
 Create queues before the first deployment:
 
 ```bash
@@ -28,7 +32,7 @@ npx wrangler queues create apnw-prod-delivery-dlq
 ```
 
 `wrangler.jsonc` binds separate Durable Objects, queues, DLQs, and Analytics
-Engine datasets by environment. Do not point both deployments at one namespace
+Engine datasets and `APP_ATTEST` service bindings by environment. Do not point both deployments at one namespace
 or queue.
 
 Production sets `workers_dev: false`. Add the intended custom domain/route in
@@ -63,7 +67,7 @@ value is deliberately `unset`, which fails all runtime work closed. Use
 `npm run deploy:production`; it overrides the placeholder with the exact Git
 commit being deployed.
 
-`/health` also imports both Apple private keys, validates their identifier
+`/health` also calls the shared Worker's private health endpoint, imports both Apple private keys, validates their identifier
 shapes, checks the configured App Attest certificate envelope, and derives a
 test correlation reference. It returns `503` without identifying the failed
 secret when this local readiness preflight fails. Correlation telemetry remains
@@ -82,15 +86,16 @@ deployment; do not place the threshold in an unreviewed runtime secret.
 ```bash
 npm ci
 npm run check
+swift test -Xswiftc -strict-concurrency=complete
 npx wrangler deploy --dry-run
 ```
 
 Review the generated binding list. It must contain `CHANNELS`, `PROVISIONING`,
-`DELIVERY_QUEUE`, and `APNW_ANALYTICS`, and no accidental public data store.
+`DELIVERY_QUEUE`, `APP_ATTEST`, and `APNW_ANALYTICS`, and no accidental public data store.
 
 ## Release order
 
-1. Deploy development.
+1. Apply shared App Attest migrations and deploy its development Worker, then APNW development.
 2. Verify `/health`.
 3. On a physical development device, generate/attest a key, provision a fresh
    channel, register, publish direct and queued events, replace a token,
@@ -100,7 +105,7 @@ Review the generated binding list. It must contain `CHANNELS`, `PROVISIONING`,
 5. Confirm queue depth drains and the development DLQ remains empty.
 6. Confirm key registration reaches Apple's development fraud-assessment
    endpoint and a normal signed `RECEIPT` metric is accepted.
-7. Deploy production.
+7. Apply shared App Attest production migrations and deploy that Worker, then APNW production.
 8. Repeat with a TestFlight build, including the production fraud endpoint.
 9. Verify production automatic invocation logs are disabled and custom logs are
    sampled at 10%.

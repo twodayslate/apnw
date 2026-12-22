@@ -7,8 +7,9 @@
   RP ID, environment, initial counter, validation category, and bundle version.
 - Provisioning challenges expire in five minutes, are single-use, and bind the
   exact app/channel/administrator transaction.
-- Assertion counters advance with a guarded atomic update. Concurrent uses of
-  one counter cannot both succeed.
+- Assertion counters advance with a guarded atomic update in the private shared
+  App Attest Worker. Concurrent uses of one counter across gateway and APNW
+  cannot both succeed. APNW retains its own capability binding and policy checks.
 - Shared capability possession alone cannot update or remove an installation,
   claim sender exclusion, or close the channel.
 - Durable Object routing depends only on a versioned public hash construction,
@@ -33,6 +34,13 @@ real app installation, and induce malformed APNs responses in tests.
 Assume the attacker cannot forge Apple's App Attest chain/signatures, extract a
 Secure Enclave private key under Apple's stated model, compromise Cloudflare or
 Apple, or obtain Worker secrets.
+
+The shared App Attest Worker and its service bindings are part of the trusted
+backend. It has no public route. APNW sends a fixed `apnw` audience.
+Shared enrollment evidence is pseudonymous security
+data and must not be logged or joined to channel state. APNW checks historical
+evidence at the trusted central enrollment timestamp, then validates refreshed
+fraud receipts at the current time. See [shared setup](shared-app-attest.md).
 
 App Attest is a provisioning gate and abuse signal, not identity or
 authorization for collaboration membership. A genuine but malicious app

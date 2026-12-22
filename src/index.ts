@@ -1,4 +1,5 @@
 import { ProvisioningObject } from "./appattest/ProvisioningObject";
+import { callShared } from "./appattest/shared";
 import {
   AppAttestVerificationError,
   normalizeAppAttestKeyID,
@@ -263,6 +264,7 @@ async function route(
         challengeID: result.challengeID,
         challenge: result.challenge,
         expiresIn: result.expiresIn,
+        registered: result.registered,
       },
       { outcome: "challenge_issued", httpStatus: 201 },
       201,
@@ -593,6 +595,7 @@ export async function runtimeReady(env: Env): Promise<boolean> {
   }
   try {
     await Promise.all([
+      callShared(env, "", "health", {}),
       channelReference(env.LOG_CORRELATION_KEY, "readiness"),
       getProviderToken(
         env.APNS_TEAM_ID,
@@ -726,9 +729,10 @@ function mutationFailure(result: {
 
 function provisioningFailure(result: {
   ok: false;
-  code: "invalid_attestation" | "rate_limited";
+  code: "invalid_attestation" | "rate_limited" | "verification_unavailable";
   retryAfter?: number;
 }): Completed {
+  if (result.code === "verification_unavailable") return error(503, "unavailable", "Service unavailable", "attestation_unavailable");
   return result.code === "rate_limited"
     ? error(
         429,

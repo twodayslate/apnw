@@ -12,6 +12,7 @@ export interface DeliveryQueueMessage {
 }
 
 export interface Env {
+  APP_ATTEST: Fetcher;
   APNS_ENVIRONMENT: ApnsEnvironment;
   APNS_KEY_ENVIRONMENT: ApnsEnvironment;
   APP_ATTEST_ENVIRONMENT: AppAttestEnvironment;

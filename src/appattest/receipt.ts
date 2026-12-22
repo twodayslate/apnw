@@ -26,6 +26,8 @@ export async function verifyAppAttestReceipt(input: {
   receipt: Uint8Array;
   requireRiskMetric: boolean;
   rootCertificatePem: string;
+  /** Only for replaying initial evidence received from the trusted shared Worker. */
+  verificationTime?: number;
 }): Promise<AppAttestReceiptClaims> {
   const receiptAsn = asn1js.fromBER(asArrayBuffer(input.receipt));
   if (receiptAsn.offset !== input.receipt.byteLength) {
@@ -41,6 +43,7 @@ export async function verifyAppAttestReceipt(input: {
   const root = new Certificate({ schema: rootAsn.result });
   const verified = await signedData.verify({
     signer: 0,
+    ...(input.verificationTime !== undefined ? { checkDate: new Date(input.verificationTime) } : {}),
     trustedCerts: [root],
     checkChain: true,
     passedWhenNotRevValues: true,
@@ -60,7 +63,7 @@ export async function verifyAppAttestReceipt(input: {
   ) {
     throw new Error("Invalid App Attest receipt");
   }
-  const now = Date.now();
+  const now = input.verificationTime ?? Date.now();
   if (
     claims.creationTime > now + 60_000 ||
     claims.creationTime < now - 5 * 60_000 ||

@@ -51,6 +51,9 @@ Content-Type: application/json
 
 3. Decode the returned unpadded-base64url `challenge` and calculate
    `SHA256(challengeBytes)`.
+   The response includes `challengeID`, `challenge`, `expiresIn: 300`, and
+   `registered`. If `registered` is true, reuse the enrollment and skip directly
+   to provisioning with a fresh `provision_channel` challenge.
 4. Pass that digest to `attestKey(_:clientDataHash:)`.
 5. Submit:
 
@@ -65,12 +68,14 @@ Content-Type: application/json
 }
 ```
 
-The server consumes the five-minute challenge before expensive validation. It
+The server consumes the five-minute challenge before expensive validation. Through
+the private shared Worker and APNW's policy checks, it
 verifies exactly one bounded CBOR object, the two-certificate chain to the
 configured Apple root, certificate validity and constraints, Apple nonce,
 credential/public-key match, RP ID, AAGUID environment, zero counter, and
 distribution extensions. It stores a second-order key reference, SPKI public
-key, counter, and policy signals—not the raw attestation. It immediately sends
+key, counter, and policy signals in APNW. The shared service retains the original
+verified enrollment evidence for reuse by other trusted service audiences. APNW sends
 the untrusted fraud receipt to Apple's matching App Attest environment, verifies
 the returned PKCS#7 signature and chain, then binds the fresh receipt's App ID,
 DER public key, and risk metric to the registered key. The latest signed receipt
@@ -130,9 +135,13 @@ Content-Type: application/json
 }
 ```
 
-APNW validates the signature, RP ID, policy extensions, and a strictly
-increasing unsigned counter, then atomically advances the counter. Provisioning
+APNW validates the RP ID, policy extensions, environment, and capability binding.
+The shared Worker verifies the signature and atomically advances the strictly
+increasing counter across both gateway and APNW requests. APNW mirrors the
+accepted counter in its policy cache before provisioning. Provisioning
 is idempotent only with the same administrator digest.
+
+See [shared App Attest configuration](shared-app-attest.md).
 
 ## Device registration
 
