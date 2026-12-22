@@ -96,10 +96,12 @@ Changing `LOG_CORRELATION_KEY` affects only future diagnostic correlation.
 - App Attest certificate trust terminates only at the configured Apple root;
   roots supplied in the attestation object are not trusted.
 
-Each provisioning shard retains at most 512 outstanding challenges. Consumed
-challenges are deleted immediately, and expired challenges are pruned before
-capacity is evaluated, so attacker-selected key IDs cannot grow challenge
-storage without bound.
+Each provisioning shard retains at most 512 outstanding challenges, with a
+limit of eight per key. Submitted enrollment challenges count toward both
+limits and keep their original expiry through service outages and shard
+restarts. At the per-key limit, APNW replaces the oldest unused challenge or
+returns `429` if all eight are pending. Consumed challenges are deleted
+immediately, and expired challenges are pruned before capacity is evaluated.
 
 ## APNs cleanup
 

@@ -22,6 +22,7 @@ import {
 } from "./schema";
 
 const CHALLENGE_TTL_MS = 5 * 60 * 1_000;
+const MAX_OUTSTANDING_CHALLENGES_PER_KEY = 8;
 export const MAX_OUTSTANDING_CHALLENGES_PER_SHARD = 512;
 
 export type ProvisioningFailure =
@@ -79,7 +80,7 @@ interface FraudRow extends Record<string, SqlStorageValue> {
 export class ProvisioningObject extends DurableObject<Env> {
   // Keep the durable challenge live during the service call. A restarted
   // object can reconcile with the shared Worker without a stranded lock.
-  private readonly pendingEnrollments = new Set<string>();
+  private readonly enrollmentsInFlight = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -127,7 +128,6 @@ export class ProvisioningObject extends DurableObject<Env> {
     purpose: "key-attestation" | "channel-provision";
   }): Promise<ChallengeResult> {
     const keyReference = await appAttestKeyReference(input.keyID);
-    this.pruneChallenges();
     const shardLimit = this.takeRateLimit(
       "shard:challenge",
       10_000,
@@ -141,26 +141,8 @@ export class ProvisioningObject extends DurableObject<Env> {
       };
     }
     const now = Date.now();
-    const challengeCapacity = this.ctx.storage.sql
-      .exec<{ count: number; next_expiry: number | null }>(
-        `SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry
-         FROM challenges WHERE used_at IS NULL AND expires_at >= ?`,
-        now,
-      )
-      .one();
-    if (
-      (challengeCapacity?.count ?? 0) >=
-      MAX_OUTSTANDING_CHALLENGES_PER_SHARD
-    ) {
-      return {
-        ok: false,
-        code: "rate_limited",
-        retryAfter: Math.max(
-          1,
-          Math.ceil(((challengeCapacity?.next_expiry ?? now) - now) / 1_000),
-        ),
-      };
-    }
+    const capacity = this.challengeSlot(keyReference);
+    if (!capacity.ok) return capacity;
     const limit = this.takeRateLimit(
       `challenge:${keyReference}`,
       120,
@@ -184,37 +166,25 @@ export class ProvisioningObject extends DurableObject<Env> {
       if (error instanceof AppAttestVerificationError) return { ok: false, code: "invalid_attestation" };
       return { ok: false, code: "verification_unavailable" };
     }
-    // Service-binding awaits allow other requests to fill this shard in the meantime.
-    // Recheck immediately before insertion, with no intervening await.
-    this.pruneChallenges();
-    const currentCapacity = this.ctx.storage.sql.exec<{ count: number; next_expiry: number | null }>(
-      "SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry FROM challenges WHERE used_at IS NULL AND expires_at >= ?",
-      Date.now(),
-    ).one();
-    if ((currentCapacity?.count ?? 0) >= MAX_OUTSTANDING_CHALLENGES_PER_SHARD) {
-      return { ok: false, code: "rate_limited", retryAfter: Math.max(1, Math.ceil(((currentCapacity?.next_expiry ?? now) - Date.now()) / 1_000)) };
-    }
+    // The binding await may have filled the shard or started an enrollment.
+    // Recheck immediately before replacing a challenge, without another await.
+    const slot = this.challengeSlot(keyReference);
+    if (!slot.ok) return slot;
     const challenge = encodeBase64Url(new TextEncoder().encode(remote.challenge as string));
-    this.ctx.storage.sql.exec(
-      `DELETE FROM challenges WHERE key_id = ? AND used_at IS NULL
-       AND challenge_id NOT IN (
-         SELECT challenge_id FROM challenges WHERE key_id = ?
-           AND used_at IS NULL ORDER BY expires_at DESC LIMIT 7
-       )`,
-      keyReference,
-      keyReference,
-    );
-    this.ctx.storage.sql.exec(
-      `INSERT INTO challenges(
-        challenge_id, challenge, purpose, key_id, binding_digest, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?)`,
-      challengeID,
-      challenge,
-      input.purpose,
-      keyReference,
-      input.bindingDigest ?? null,
-      now + CHALLENGE_TTL_MS,
-    );
+    this.ctx.storage.transactionSync(() => {
+      if (slot.evict) this.deleteChallenge(slot.evict);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO challenges(
+          challenge_id, challenge, purpose, key_id, binding_digest, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+        challengeID,
+        challenge,
+        input.purpose,
+        keyReference,
+        input.bindingDigest ?? null,
+        now + CHALLENGE_TTL_MS,
+      );
+    });
     return {
       ok: true,
       challengeID,
@@ -262,11 +232,17 @@ export class ProvisioningObject extends DurableObject<Env> {
       keyReference,
     );
     if (!challenge) return { ok: false, code: "invalid_attestation" };
-    if (this.pendingEnrollments.has(input.challengeID)) {
+    if (this.enrollmentsInFlight.has(input.challengeID)) {
       return { ok: false, code: "verification_unavailable" };
     }
     const existing = this.localKey(keyReference);
-    this.pendingEnrollments.add(input.challengeID);
+    // Protect the original proof during the binding call and between retries.
+    // Neither a retry nor a registration check extends the original expiry.
+    this.ctx.storage.sql.exec(
+      "UPDATE challenges SET enrollment_pending = 1 WHERE challenge_id = ? AND enrollment_pending = 0",
+      input.challengeID,
+    );
+    this.enrollmentsInFlight.add(input.challengeID);
     try {
       await callShared(this.env, input.appID, "attest", {
         keyId: canonicalKeyID(input.keyID), challenge: new TextDecoder("utf-8", { fatal: true }).decode(decodeCanonicalBase64Url(challenge.challenge)),
@@ -278,7 +254,7 @@ export class ProvisioningObject extends DurableObject<Env> {
       this.deleteChallenge(input.challengeID);
       return { ok: false, code: "invalid_attestation" };
     } finally {
-      this.pendingEnrollments.delete(input.challengeID);
+      this.enrollmentsInFlight.delete(input.challengeID);
     }
 
     // The shared Worker has committed. A later policy lookup failure must
@@ -512,15 +488,38 @@ export class ProvisioningObject extends DurableObject<Env> {
     return { allowed: true };
   }
 
-  private pruneChallenges(): void {
-    this.ctx.storage.sql.exec(
-      "DELETE FROM challenges WHERE expires_at < ?",
-      Date.now(),
-    );
-    this.ctx.storage.sql.exec(
-      "DELETE FROM rate_limits WHERE window_started_at < ?",
-      Date.now() - 10 * 60 * 1_000,
-    );
+  private challengeSlot(keyReference: string):
+    | { ok: true; evict?: string }
+    | { ok: false; code: "rate_limited"; retryAfter: number } {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM challenges WHERE expires_at <= ?", now);
+    sql.exec("DELETE FROM rate_limits WHERE window_started_at < ?", now - 10 * 60 * 1_000);
+    const full = (expiry: number) => ({
+      ok: false as const,
+      code: "rate_limited" as const,
+      retryAfter: Math.max(1, Math.ceil((expiry - now) / 1_000)),
+    });
+    const shard = sql.exec<{ count: number; next_expiry: number | null }>(
+      "SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry FROM challenges WHERE used_at IS NULL",
+    ).one();
+    if (shard.count >= MAX_OUTSTANDING_CHALLENGES_PER_SHARD) {
+      return full(shard.next_expiry ?? now);
+    }
+    if (shard.count < MAX_OUTSTANDING_CHALLENGES_PER_KEY) return { ok: true };
+
+    // Keep submitted enrollments first, then the newest unused challenges.
+    // If even the last slot is protected, wait for the earliest expiry.
+    const last = sql.exec<{ challenge_id: string; enrollment_pending: number; expires_at: number }>(
+      `SELECT challenge_id, enrollment_pending, expires_at FROM challenges
+       WHERE key_id = ? AND used_at IS NULL
+       ORDER BY enrollment_pending DESC, expires_at DESC, rowid DESC LIMIT 1 OFFSET ?`,
+      keyReference,
+      MAX_OUTSTANDING_CHALLENGES_PER_KEY - 1,
+    ).toArray()[0];
+    if (!last) return { ok: true };
+    if (last.enrollment_pending) return full(last.expires_at);
+    return { ok: true, evict: last.challenge_id };
   }
 
   async alarm(): Promise<void> {

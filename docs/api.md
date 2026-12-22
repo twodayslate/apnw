@@ -77,6 +77,11 @@ APNW accepts one in-flight enrollment per challenge and returns `503` for an
 overlapping attempt. A successful enrollment or definitive rejection consumes
 the challenge. This retry procedure applies only to enrollment.
 
+Registration checks preserve pending enrollment challenges without extending
+their expiry. Each key can have eight outstanding challenges. If all eight
+are pending enrollments, requests for a new challenge return `429` with
+`Retry-After`. Existing challenges can still be submitted until they expire.
+
 Through the private shared Worker and APNW's policy checks, the server
 verifies exactly one bounded CBOR object, the two-certificate chain to the
 configured Apple root, certificate validity and constraints, Apple nonce,

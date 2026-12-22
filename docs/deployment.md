@@ -140,8 +140,14 @@ capabilities as part of server-key maintenance.
 
 ## Future schema changes
 
-The checked-in Channel and Provisioning schemas are the initial production
-version (`v1`); there are no pre-release migrations. For a future schema change:
+The Channel and Provisioning schemas are both at `v2`. Each Provisioning shard
+upgrades automatically on startup. The migration preserves existing challenges
+and their expiry times. Version 1 did not track submissions, so the migration
+protects all outstanding enrollment challenges until their original expiry.
+Keys with eight such challenges may briefly receive `429` on new challenge
+requests. Keep rollback builds compatible with schema version 2.
+
+For a future schema change:
 
 1. Update the complete create schema for new Durable Objects.
 2. Increment that schema's current version by exactly one.

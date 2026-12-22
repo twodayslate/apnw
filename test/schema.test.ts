@@ -1,6 +1,10 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  PROVISIONING_SCHEMA_MIGRATIONS,
+  PROVISIONING_SCHEMA_VERSION,
+} from "../src/appattest/schema";
+import {
   applySchemaMigrations,
   schemaMigrationPath,
 } from "../src/storage/schema";
@@ -35,7 +39,43 @@ describe("Durable Object schemas", () => {
     );
 
     expect(channelVersion).toBe(2);
-    expect(provisioningVersion).toBe(1);
+    expect(provisioningVersion).toBe(2);
+  });
+
+  it("preserves live challenges when upgrading a v1 provisioning shard", async () => {
+    const shard = env.PROVISIONING.get(
+      env.PROVISIONING.idFromName(`migration:${crypto.randomUUID()}`),
+    );
+    await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("ALTER TABLE challenges DROP COLUMN enrollment_pending");
+      sql.exec("UPDATE schema_metadata SET version = 1 WHERE singleton = 1");
+      const expiresAt = Date.now() + 60_000;
+      sql.exec(
+        `INSERT INTO challenges(challenge_id, challenge, purpose, key_id, expires_at)
+         VALUES ('original', 'proof-challenge', 'key-attestation', 'key', ?),
+                ('provision', 'channel-challenge', 'channel-provision', 'key', ?)`,
+        expiresAt, expiresAt,
+      );
+      applySchemaMigrations(
+        state.storage,
+        PROVISIONING_SCHEMA_VERSION,
+        PROVISIONING_SCHEMA_MIGRATIONS,
+      );
+      sql.exec(
+        `INSERT INTO challenges(challenge_id, challenge, purpose, key_id, expires_at)
+         VALUES ('fresh', 'new-challenge', 'key-attestation', 'key', ?)`,
+        expiresAt,
+      );
+      expect(sql.exec("SELECT version FROM schema_metadata").one()).toEqual({ version: 2 });
+      expect(sql.exec(
+        "SELECT challenge, expires_at, enrollment_pending FROM challenges ORDER BY challenge_id",
+      ).toArray()).toEqual([
+        { challenge: "new-challenge", expires_at: expiresAt, enrollment_pending: 0 },
+        { challenge: "proof-challenge", expires_at: expiresAt, enrollment_pending: 1 },
+        { challenge: "channel-challenge", expires_at: expiresAt, enrollment_pending: 0 },
+      ]);
+    });
   });
 
   it("plans only complete sequential migrations", () => {

@@ -19,6 +19,9 @@ await build({
     export class TestProvisioningObject extends ProvisioningObject {
       policy(key) { return this.ctx.storage.sql.exec("SELECT fraud_status,assertion_counter FROM app_attest_keys WHERE key_id = ?",key).toArray()[0]; }
       hasChallenge(id) { return this.ctx.storage.sql.exec("SELECT 1 FROM challenges WHERE challenge_id = ?", id).toArray().length === 1; }
+      challenges(key) { return this.ctx.storage.sql.exec("SELECT challenge_id, expires_at FROM challenges WHERE key_id = ?", key).toArray(); }
+      restart() { this.ctx.abort("test restart"); }
+      setClock(now) { Date.now = () => now; }
     }` },
   bundle: true, platform: "browser", format: "esm", target: "es2022", external: ["cloudflare:workers"], outfile: ".wrangler/integration/apnw.js",
 });
@@ -109,18 +112,26 @@ test("D1 rollback preserves both enrollment challenges until a definitive reject
     const pending = () => db.prepare("SELECT challenge FROM app_attest_challenges WHERE challenge = ?").bind(challenge).first();
     await db.prepare("CREATE TRIGGER offline BEFORE DELETE ON app_attest_challenges BEGIN SELECT RAISE(ABORT,'offline'); END").run();
     assert.equal((await submit()).status, 503);
-    assert.equal(await stub.hasChallenge(challengeID), true);
+    await assert.rejects(() => stub.restart(), /test restart/);
+    const ns = await mf.getDurableObjectNamespace("PROVISIONING", "apnw");
+    const restarted = ns.get(ns.idFromName(shardName(f.keyId)));
+    // The Swift client checks registration with a fresh challenge before each retry.
+    for (let i = 0; i < 10; ++i) {
+      await enrollment(mf, f);
+      assert.equal((await submit()).status, 503);
+    }
+    assert.equal(await restarted.hasChallenge(challengeID), true);
     assert.deepEqual(await pending(), { challenge });
     await db.prepare("DROP TRIGGER offline").run();
     // Our test CA is deliberately distinct from Apple's. The real shared Worker
     // rejects this proof once D1 can commit the challenge consumption.
     assert.equal((await submit()).status, 404);
     assert.equal(await pending(), null);
-    assert.equal(await stub.hasChallenge(challengeID), false);
+    assert.equal(await restarted.hasChallenge(challengeID), false);
   });
 });
 
-test("APNW forwards only one enrollment at a time and consumes the retry on success", { timeout: 10_000 }, async () => {
+test("APNW protects in-flight and retryable enrollments across repeated status checks", { timeout: 10_000 }, async () => {
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   const attempts = [];
@@ -142,14 +153,26 @@ test("APNW forwards only one enrollment at a time and consumes the retry on succ
   await withWorkers(async (mf, f, db, stub) => {
     shared = await mf.getWorker("app-attest");
     const { challengeID, submit } = await enrollment(mf, f);
+    const [original] = await stub.challenges(keyRef(f.keyId));
     const first = submit();
     await entered.promise;
     let concurrent;
-    try { concurrent = await submit(); }
-    finally { release.resolve(); }
+    try {
+      for (let i = 0; i < 8; ++i) await enrollment(mf, f);
+      concurrent = await submit();
+    } finally { release.resolve(); }
     assert.equal((await first).status, 503);
     assert.equal(concurrent.status, 503);
     assert.equal(attempts.length, 1);
+    for (let i = 0; i < 12; ++i) {
+      const response = await send(mf, "app-attest/challenge", {
+        keyID: f.keyId, purpose: i % 2 ? "attest_key" : "provision_channel",
+      });
+      assert.equal(response.status, 201);
+    }
+    const retained = await stub.challenges(keyRef(f.keyId));
+    assert.equal(retained.length, 8);
+    assert.deepEqual(retained.find(row => row.challenge_id === challengeID), original);
     const retry = await submit();
     assert.equal(retry.status, 201, await retry.text());
     assert.equal((await stub.policy(keyRef(f.keyId))).fraud_status, "accepted");
@@ -157,6 +180,33 @@ test("APNW forwards only one enrollment at a time and consumes the retry on succ
     assert.equal((await submit()).status, 404);
     assert.equal(attempts.length, 2);
     assert.deepEqual(attempts[1], attempts[0]);
+  }, { binding });
+});
+
+test("a key with eight pending proofs waits for expiry without losing any proof", async () => {
+  const binding = async (request) => new URL(request.url).pathname === "/v1/challenge"
+    ? Response.json({ ok: true, registered: false, challenge: crypto.randomUUID() })
+    : Response.json({ ok: false, code: "verification_unavailable" }, { status: 503 });
+  await withWorkers(async (mf, f, db, stub) => {
+    const pending = [];
+    const start = Date.now();
+    for (let i = 0; i < 8; ++i) {
+      await stub.setClock(start + i * 1_000);
+      const item = await enrollment(mf, f);
+      assert.equal((await item.submit()).status, 503);
+      pending.push(item);
+    }
+    await stub.setClock(start + 299_999);
+    assert.equal((await pending[0].submit()).status, 503);
+    const blocked = await send(mf, "app-attest/challenge", { keyID: f.keyId, purpose: "attest_key" }, {});
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.headers.get("retry-after"), "1");
+    for (const item of pending) assert.equal(await stub.hasChallenge(item.challengeID), true);
+    await stub.setClock(start + 300_000);
+    assert.equal((await pending[0].submit()).status, 404);
+    const fresh = await enrollment(mf, f);
+    const rows = await stub.challenges(keyRef(f.keyId));
+    assert.deepEqual(rows.map(row => row.challenge_id).sort(), [...pending.slice(1), fresh].map(item => item.challengeID).sort());
   }, { binding });
 });
 
