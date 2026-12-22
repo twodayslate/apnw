@@ -77,13 +77,15 @@ public actor APNWProvisioningClient {
                 let challenge: String
                 let registered: Bool
                 let buildPolicyId: String?
+                let keyStatus: AppAttestKeyStatus?
+                let serviceStatus: AppAttestServiceStatus?
             }
             let value = try JSONDecoder().decode(Challenge.self, from: data)
             guard UUID(uuidString: value.challengeID) != nil,
                   let bytes = Data(base64Encoded: Self.paddedBase64(value.challenge)),
                   let challenge = String(data: bytes, encoding: .utf8) else { throw APNWProvisioningError.invalidServerResponse }
             return AppAttestChallenge(challenge: challenge, registered: value.registered, id: value.challengeID,
-                                      buildPolicyId: value.buildPolicyId)
+                                      buildPolicyId: value.buildPolicyId, keyStatus: value.keyStatus, serviceStatus: value.serviceStatus)
         }, attest: { keyId, challenge, proof in
             guard let id = challenge.id else { throw APNWProvisioningError.invalidServerResponse }
             do {
@@ -122,7 +124,8 @@ public actor APNWProvisioningClient {
             let code = error?["code"] as? String ?? object?["code"] as? String
             if resource == "app-attest/keys", http.statusCode == 403, code == "build_not_allowed" {
                 let revision = error?["buildPolicyId"] as? String ?? object?["buildPolicyId"] as? String
-                throw AppAttestBuildRejection(buildPolicyId: revision)
+                let registered = error?["registered"] as? Bool ?? object?["registered"] as? Bool ?? false
+                throw AppAttestBuildRejection(buildPolicyId: revision, registered: registered)
             }
             throw AppAttestError.server(status: http.statusCode, code: code)
         }

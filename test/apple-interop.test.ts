@@ -71,6 +71,22 @@ describe("Apple App Attest interoperability", () => {
     });
   }
 
+  it("separates historical identity evidence from current assertion policy", async () => {
+    const strict = { ...app, appAttest: { ...app.appAttest, extensionPolicy: "required" as const } };
+    const input = {
+      app: strict, teamID, appAttestEnvironment: "production" as const,
+      verificationTime: Date.parse("2024-02-07T21:09:00Z"), rootCertificatePem,
+      keyID: production.keyId, attestation: decode(production.attestation),
+      clientDataHash: await digest(decode(production.challenge)),
+    };
+    await expect(verifyAttestation(input)).rejects.toThrow();
+    await expect(verifyAttestation({ ...input, enforceBuildPolicy: false })).resolves.toHaveProperty("publicKeySpki");
+    await expect(validateAssertionPolicy({
+      app: strict, teamID, appAttestEnvironment: "production",
+      previousCounter: 0, assertion: decode(assertion.assertion),
+    })).rejects.toThrow();
+  });
+
   it("checks Apple's signed 37-byte assertion with the AT flag set", async () => {
     const input = {
       app, teamID, appAttestEnvironment: "production" as const,

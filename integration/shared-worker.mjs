@@ -100,11 +100,12 @@ async function withWorkers(run, { risk = 0, binding = "app-attest", historical =
 const send = (mf, resource, body, headers = capabilityHeaders, method = "POST") => mf.dispatchFetch(`https://apnw.test/v1/apps/${appId}/${resource}`, {
   method, headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
 });
-async function provision(mf, f, counter, { mutate = false, expectedRegistered = true, beforeSend, ...options } = {}) {
+async function provision(mf, f, counter, { mutate = false, expectedRegistered = true, expectedServiceStatus = "ready", beforeSend, ...options } = {}) {
   const response = await send(mf, "app-attest/challenge", { keyID: f.keyId, purpose: "provision_channel" });
   assert.equal(response.status, 201, await response.clone().text());
   const challenge = await response.json();
   assert.equal(challenge.registered, expectedRegistered);
+  assert.equal(challenge.serviceStatus, expectedServiceStatus);
   const binding = sha256(["apnw-provision-binding-v1", "PUT", "provision_channel", "development", appId,
     sha256(Buffer.from(cap, "base64url")).toString("hex"), sha256(Buffer.from(admin, "base64url")).toString("hex")].join("\n"));
   if (beforeSend) await beforeSend();
@@ -128,7 +129,7 @@ test("APNW preserves verified build denials and consumes the local enrollment ch
     if (new URL(request.url).pathname === "/v1/challenge") {
       return Response.json({ ok: true, registered: false, challenge: crypto.randomUUID(), buildPolicyId: "policy-1" });
     }
-    return Response.json({ ok: false, code: "build_not_allowed", buildPolicyId: "policy-2" }, { status: 403 });
+    return Response.json({ ok: false, code: "build_not_allowed", buildPolicyId: "policy-2", registered: true }, { status: 403 });
   };
   await withWorkers(async (mf, f, _db, stub) => {
     const { buildPolicyId, challengeID, submit } = await enrollment(mf, f);
@@ -138,6 +139,7 @@ test("APNW preserves verified build denials and consumes the local enrollment ch
     const { error } = await response.json();
     assert.equal(error.code, "build_not_allowed");
     assert.equal(error.buildPolicyId, "policy-2");
+    assert.equal(error.registered, true);
     assert.equal(await stub.hasChallenge(challengeID), false);
     assert.equal((await submit()).status, 404);
   }, { binding });
@@ -334,9 +336,9 @@ test("historical enrollment evidence is verified at enrollment time and fraud re
 test("expired gateway enrollment receipts request fresh enrollment before Apple exchange", async () => {
   await withWorkers(async (mf, f, db, stub) => {
     // An old proof still verifies at enrollment time, but its receipt can no
-    // longer be exchanged. Keeping registered=true would strand this identity.
+    // longer be exchanged. Service eligibility leaves registration intact.
     for (const counter of [1, 2]) {
-      const response = await provision(mf, f, counter, { expectedRegistered: false });
+      const response = await provision(mf, f, counter, { expectedServiceStatus: "receipt_expired" });
       assert.equal(response.status, 409);
       assert.equal((await response.json()).error.code, "enrollment_required");
     }
@@ -365,7 +367,7 @@ test("APNW uses the latest cached receipt and recovers after its expiry across r
     });
     assert.equal(response.status, 409);
     assert.equal((await response.json()).error.code, "enrollment_required");
-    assert.equal((await provision(mf, f, 4, { expectedRegistered: false })).status, 409);
+    assert.equal((await provision(mf, f, 4, { expectedServiceStatus: "receipt_expired" })).status, 409);
     assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 2);
     assert.equal(f.receiptRequests.length, 1);
   }, { historical: true });
