@@ -7,11 +7,20 @@ import { dirname, join } from "node:path";
 import { build } from "esbuild";
 import { Encoder } from "cbor-x";
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from "miniflare";
-import { fixture, appId, appleAppId } from "./fixtures.mjs";
+import { fixture, appId, appleAppId, receiptRootBase64 } from "./fixtures.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.resolve("@twodayslate/app-attest/worker"))));
 await mkdir(".wrangler/integration", { recursive: true });
 await build({
+  // Substitute the receipt CA only in the generated integration bundle.
+  plugins: [{
+    name: "test-receipt-ca",
+    setup(build) {
+      build.onLoad({ filter: /receipt-root\.ts$/ }, () => ({
+        contents: `export const receiptRootBase64 = ${JSON.stringify(receiptRootBase64)};`,
+      }));
+    },
+  }],
   stdin: { resolveDir: process.cwd(), contents: `
     import handler, { ProvisioningObject } from "./src/index.ts";
     export { ChannelObject } from "./src/index.ts";
@@ -38,8 +47,9 @@ function shardName(keyId) {
 const cap = Buffer.alloc(32, 1).toString("base64url"), admin = Buffer.alloc(32, 2).toString("base64url");
 const capabilityHeaders = { Authorization: `Bearer ${cap}`, "X-Channel-Admin-Authorization": `Bearer ${admin}` };
 const encoder = new Encoder({ useRecords: false });
-function assertion(f, counter, payload) {
-  const authData = Buffer.concat([sha256(appleAppId), Buffer.alloc(5)]);
+function assertion(f, counter, payload, { flags = 0x40, extensions } = {}) {
+  const authData = Buffer.concat([sha256(appleAppId), Buffer.alloc(5), extensions ? encoder.encode(extensions) : Buffer.alloc(0)]);
+  authData[32] = flags;
   authData.writeUInt32BE(counter, 33);
   const nonce = sha256(Buffer.concat([authData, sha256(payload)]));
   return Buffer.from(encoder.encode({ signature: new Uint8Array(sign("sha256", nonce, f.keys.privateKey)), authenticatorData: new Uint8Array(authData) })).toString("base64");
@@ -58,7 +68,12 @@ async function withWorkers(run, { risk = 0, binding = "app-attest", historical =
       APNS_KEY_ID: "TESTKEY123", APNS_TEAM_ID: "TESTTEAM12", APNS_KEY_P8: Buffer.from(provider).toString("base64"),
       DEVICECHECK_KEY_ID: "TESTDC1234", DEVICECHECK_KEY_P8: Buffer.from(provider).toString("base64"), APP_ATTEST_ROOT_CERT_PEM: f.root,
       LOG_CORRELATION_KEY: Buffer.alloc(32, 3).toString("base64url"), LOG_SAMPLE_RATE: "0" },
-    outboundService: async () => new Response(f.receipt),
+    outboundService: async (request) => {
+      const body = await request.text();
+      if (request.method !== "POST" || request.url !== "https://data-development.appattest.apple.com/v1/attestationData" ||
+          body !== f.initialReceipt) return new Response(null, { status: 400 });
+      return new Response(f.receipt);
+    },
   }, {
     name: "app-attest", scriptPath: ".wrangler/integration/attest.js", modules: true,
     compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"], d1Databases: { DB: "attest-integration" },
@@ -82,7 +97,7 @@ async function withWorkers(run, { risk = 0, binding = "app-attest", historical =
 const send = (mf, resource, body, headers = capabilityHeaders, method = "POST") => mf.dispatchFetch(`https://apnw.test/v1/apps/${appId}/${resource}`, {
   method, headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
 });
-async function provision(mf, f, counter, mutate = false) {
+async function provision(mf, f, counter, { mutate = false, ...options } = {}) {
   const response = await send(mf, "app-attest/challenge", { keyID: f.keyId, purpose: "provision_channel" });
   assert.equal(response.status, 201, await response.clone().text());
   const challenge = await response.json();
@@ -90,7 +105,7 @@ async function provision(mf, f, counter, mutate = false) {
   const binding = sha256(["apnw-provision-binding-v1", "PUT", "provision_channel", "development", appId,
     sha256(Buffer.from(cap, "base64url")).toString("hex"), sha256(Buffer.from(admin, "base64url")).toString("hex")].join("\n"));
   return send(mf, "channel", { keyID: f.keyId, challengeID: challenge.challengeID,
-    assertion: assertion(f, counter, Buffer.concat([Buffer.from(challenge.challenge, "base64url"), binding])) },
+    assertion: assertion(f, counter, Buffer.concat([Buffer.from(challenge.challenge, "base64url"), binding]), options) },
     mutate ? { ...capabilityHeaders, "X-Channel-Admin-Authorization": `Bearer ${Buffer.alloc(32, 4).toString("base64url")}` } : capabilityHeaders, "PUT");
 }
 
@@ -240,7 +255,36 @@ test("one gateway enrollment provisions APNW, applies its receipt policy, and us
     assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 2);
     assert.equal((await stub.policy(keyRef(f.keyId))).fraud_status, "accepted");
     assert.equal((await provision(mf, f, 2)).status, 404);
-    assert.equal((await provision(mf, f, 3, true)).status, 404);
+    assert.equal((await provision(mf, f, 3, { mutate: true })).status, 404);
+  });
+});
+
+test("APNW and the shared Worker agree on Apple assertion flags and both extension formats", async () => {
+  await withWorkers(async (mf, f, db, stub) => {
+    const named = { validationCategory: 3, bundleVersion: "42" };
+    const apple = { apple_validation_category_01: Uint8Array.of(3, 0, 0, 0), apple_bundle_version_01: "42" };
+    const attempts = [
+      { flags: 0 },
+      { flags: 0x40 },
+      { flags: 0x80, extensions: named },
+      { flags: 0x40, extensions: apple },
+      { flags: 0xc0, extensions: named },
+    ];
+    for (const [index, options] of attempts.entries()) {
+      const response = await provision(mf, f, index + 1, options);
+      assert.equal(response.status, index === 0 ? 201 : 200, await response.clone().text());
+    }
+    for (const options of [
+      { flags: 0x80 },
+      { extensions: { ...named, validationCategory: 4 } },
+      { extensions: { ...named, bundleVersion: " " } },
+      { extensions: { ...named, apple_bundle_version_01: "42" } },
+      { extensions: { ...named, apple_validation_category_01: apple.apple_validation_category_01 } },
+    ]) {
+      assert.equal((await provision(mf, f, attempts.length + 1, options)).status, 404);
+    }
+    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, attempts.length);
+    assert.equal((await stub.policy(keyRef(f.keyId))).assertion_counter, attempts.length);
   });
 });
 

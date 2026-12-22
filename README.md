@@ -49,7 +49,7 @@ membership, and does not prevent an authorized participant from deliberately
 sharing a capability. Capability distribution and membership remain the app's
 responsibility.
 
-Key registration exchanges Apple's untrusted attestation receipt for a signed
+Key registration exchanges Apple's verified attestation receipt for a signed
 risk receipt, verifies its chain, App ID, public key, age, and metric, and
 refreshes it after Apple's `notBefore` time. A known metric above the checked-in
 app threshold blocks provisioning. Apple or network unavailability is retried
@@ -181,7 +181,8 @@ The Worker-runtime suite covers:
   repeated-token quarantine, and token-rotation races;
 - telemetry privacy and failure isolation.
 
-Tests use generated certificates and a test APNs key and do not contact Apple.
+Tests use historical Apple-signed examples, generated certificates, and a
+test APNs key. They run without contacting Apple.
 
 ## Production
 

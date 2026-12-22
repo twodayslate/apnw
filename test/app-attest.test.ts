@@ -225,20 +225,20 @@ describe("App Attest verifier", () => {
     ).rejects.toThrow("rejected");
   });
 
-  it("parses the documented App Attest receipt fields and DER public key", async () => {
-    const publicKey = crypto.getRandomValues(new Uint8Array(91));
+  it("extracts the credential public key and fraud metric from raw receipt fields", async () => {
+    const fixture = await makeAttestationFixture();
     const payload = makeReceiptPayload([
-      receiptStringField(2, `${teamID}.${app.bundleID}`),
-      receiptStringField(3, base64(publicKey)),
-      receiptStringField(6, "RECEIPT"),
-      receiptStringField(12, new Date().toISOString()),
-      receiptStringField(17, "5"),
-      receiptStringField(19, new Date(Date.now() + 60_000).toISOString()),
-      receiptStringField(21, new Date(Date.now() + 86_400_000).toISOString()),
+      receiptField(2, `${teamID}.${app.bundleID}`),
+      receiptField(3, fixture.certificate),
+      receiptField(6, "RECEIPT"),
+      receiptField(12, new Date().toISOString()),
+      receiptField(17, "5"),
+      receiptField(19, new Date(Date.now() + 60_000).toISOString()),
+      receiptField(21, new Date(Date.now() + 86_400_000).toISOString()),
     ]);
     expect(parseAppAttestReceiptPayload(payload)).toMatchObject({
       appID: `${teamID}.${app.bundleID}`,
-      attestedPublicKey: publicKey,
+      attestedPublicKey: Uint8Array.from(atob(fixture.publicKeySpki), (c) => c.charCodeAt(0)),
       receiptType: "RECEIPT",
       riskMetric: 5,
     });
@@ -246,22 +246,36 @@ describe("App Attest verifier", () => {
 
   it("rejects duplicate and malformed App Attest receipt fields", () => {
     const duplicate = makeReceiptPayload([
-      receiptStringField(2, `${teamID}.${app.bundleID}`),
-      receiptStringField(2, `${teamID}.${app.bundleID}`),
+      receiptField(2, `${teamID}.${app.bundleID}`),
+      receiptField(2, `${teamID}.${app.bundleID}`),
     ]);
     expect(() => parseAppAttestReceiptPayload(duplicate)).toThrow(
       "Duplicate receipt field",
     );
 
     const malformedKey = makeReceiptPayload([
-      receiptStringField(2, `${teamID}.${app.bundleID}`),
-      receiptStringField(3, "not base64"),
-      receiptStringField(6, "RECEIPT"),
-      receiptStringField(12, new Date().toISOString()),
+      receiptField(2, `${teamID}.${app.bundleID}`),
+      receiptField(3, "not a certificate"),
+      receiptField(6, "RECEIPT"),
+      receiptField(12, new Date().toISOString()),
     ]);
     expect(() => parseAppAttestReceiptPayload(malformedKey)).toThrow(
       "Invalid App Attest receipt field",
     );
+  });
+
+  it("requires the entire fraud metric to be a nonnegative decimal integer", async () => {
+    const fixture = await makeAttestationFixture();
+    for (const invalid of ["", "-1", "3.5", "5x", "9007199254740992"]) {
+      const payload = makeReceiptPayload([
+        receiptField(2, `${teamID}.${app.bundleID}`),
+        receiptField(3, fixture.certificate),
+        receiptField(6, "RECEIPT"),
+        receiptField(12, new Date().toISOString()),
+        receiptField(17, invalid),
+      ]);
+      expect(() => parseAppAttestReceiptPayload(payload)).toThrow("Invalid App Attest receipt metric");
+    }
   });
 
   it("fails closed for permanent fraud-receipt failures", () => {
@@ -276,14 +290,14 @@ describe("App Attest verifier", () => {
     expect(isProvisioningEligibleFraudStatus("accepted")).toBe(true);
   });
 
-  it("decodes a stored fraud receipt to the exact binary request body", async () => {
+  it("posts the canonical base64 receipt exactly as Apple expects", async () => {
     const receipt = new Uint8Array([0x30, 0x80, 0x06, 0x09, 0xff, 0x00]);
     const request = new Request("https://data.appattest.apple.com", {
       method: "POST",
       body: fraudReceiptRequestBody(base64(receipt)),
     });
 
-    expect(new Uint8Array(await request.arrayBuffer())).toEqual(receipt);
+    expect(await request.text()).toBe(base64(receipt));
     expect(() => fraudReceiptRequestBody("not canonical base64")).toThrow(
       "Invalid App Attest receipt",
     );
@@ -297,6 +311,7 @@ async function makeAttestationFixture(): Promise<{
   keyID: string;
   publicKeySpki: string;
   rootPem: string;
+  certificate: ArrayBuffer;
 }> {
   const now = Date.now();
   const validity = {
@@ -431,6 +446,7 @@ async function makeAttestationFixture(): Promise<{
       new Uint8Array(await crypto.subtle.exportKey("spki", leafKeys.publicKey)),
     ),
     rootPem: root.toString("pem"),
+    certificate: leaf.rawData,
   };
 }
 
@@ -457,7 +473,7 @@ async function makeAssertion(
   const rawSignature = await crypto.subtle.sign(
     { name: "ECDSA", hash: "SHA-256" },
     privateKey,
-    concat(authData, clientDataHash),
+    await crypto.subtle.digest("SHA-256", concat(authData, clientDataHash)),
   );
   const signature = new AsnEcSignatureFormatter().toAsnSignature(
     { name: "ECDSA", namedCurve: "P-256", hash: "SHA-256" } as EcdsaParams,
@@ -500,8 +516,8 @@ function base64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function receiptStringField(type: number, value: string): asn1js.Sequence {
-  const encodedValue = new asn1js.Utf8String({ value }).toBER(false);
+function receiptField(type: number, value: string | ArrayBuffer): asn1js.Sequence {
+  const encodedValue = typeof value === "string" ? new TextEncoder().encode(value).buffer : value;
   return new asn1js.Sequence({
     value: [
       new asn1js.Integer({ value: type }),

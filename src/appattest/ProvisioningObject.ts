@@ -5,10 +5,7 @@ import { encodeBase64Url } from "../auth";
 import { getProviderToken } from "../apns/jwt";
 import { applySchemaMigrations } from "../storage/schema";
 import type { Env } from "../types";
-import {
-  verifyAppAttestReceipt,
-  type AppAttestReceiptClaims,
-} from "./receipt";
+import { verifyAppAttestReceipt } from "./receipt";
 import {
   AppAttestVerificationError,
   validateAssertionPolicy,
@@ -385,25 +382,37 @@ export class ProvisioningObject extends DurableObject<Env> {
     const evidence = remote.evidence;
     if (!evidence || typeof evidence.attestation !== "string" || typeof evidence.client_data_hash !== "string" ||
       typeof evidence.attested_at !== "number" || evidence.attested_at > Date.now() + 60_000) throw new AppAttestVerificationError();
+    const clientDataHash = decodeFraudReceiptBase64(evidence.client_data_hash);
     const verified = await verifyAttestation({
       app, appAttestEnvironment: this.env.APP_ATTEST_ENVIRONMENT,
       attestation: decodeFraudReceiptBase64(evidence.attestation),
-      clientDataHash: decodeFraudReceiptBase64(evidence.client_data_hash), keyID,
+      clientDataHash, keyID,
       rootCertificatePem: this.env.APP_ATTEST_ROOT_CERT_PEM, teamID: this.env.APNS_TEAM_ID,
       verificationTime: evidence.attested_at,
     });
     if (verified.publicKeySpki !== spkiFromPem(remote.publicKey)) throw new AppAttestVerificationError();
-    await this.cachePolicyKey(app, appID, keyReference, verified, evidence.attested_at);
+    try {
+      await verifyAppAttestReceipt({
+        type: "ATTEST",
+        expectedAppID: remote.appleAppId,
+        expectedPublicKeySpki: verified.publicKeySpki,
+        environment: remote.environment,
+        receipt: verified.receipt,
+        verificationTime: evidence.attested_at,
+        clientDataHash,
+      });
+    } catch {
+      throw new AppAttestVerificationError();
+    }
+    await this.cachePolicyKey(appID, keyReference, verified);
     return this.localKey(keyReference);
   }
 
-  private async cachePolicyKey(app: AppConfig, appID: string, keyReference: string,
-                               verified: VerifiedAttestation, verificationTime: number): Promise<void> {
-    const initialReceipt = await verifyInitialReceipt({
-      app, publicKeySpki: verified.publicKeySpki, receipt: verified.receipt,
-      rootCertificatePem: this.env.APP_ATTEST_ROOT_CERT_PEM, teamID: this.env.APNS_TEAM_ID, verificationTime,
-    });
-    if (initialReceipt.receiptType !== "ATTEST") throw new AppAttestVerificationError();
+  private async cachePolicyKey(
+    appID: string,
+    keyReference: string,
+    verified: VerifiedAttestation,
+  ): Promise<void> {
     const now = Date.now();
     this.ctx.storage.sql.exec(
       `INSERT INTO app_attest_keys(
@@ -625,12 +634,9 @@ export class ProvisioningObject extends DurableObject<Env> {
         expectedAppID: `${this.env.APNS_TEAM_ID}.${app.bundleID}`,
         expectedPublicKeySpki: row.public_key_spki,
         receipt: updatedReceipt,
-        requireRiskMetric: true,
-        rootCertificatePem: this.env.APP_ATTEST_ROOT_CERT_PEM,
+        type: "RECEIPT",
+        environment: this.env.APP_ATTEST_ENVIRONMENT,
       });
-      if (claims.receiptType !== "RECEIPT") {
-        throw new Error("Invalid refreshed App Attest receipt");
-      }
       const status =
         claims.riskMetric! > app.appAttest.maxFraudRiskMetric
           ? "blocked"
@@ -715,28 +721,6 @@ export function fraudStatusForHttpFailure(status: number): FraudStatus {
   return status === 429 || status >= 500 ? "pending" : "error";
 }
 
-async function verifyInitialReceipt(input: {
-  app: AppConfig;
-  publicKeySpki: string;
-  receipt: Uint8Array;
-  rootCertificatePem: string;
-  teamID: string;
-  verificationTime?: number;
-}): Promise<AppAttestReceiptClaims> {
-  try {
-    return await verifyAppAttestReceipt({
-      expectedAppID: `${input.teamID}.${input.app.bundleID}`,
-      expectedPublicKeySpki: input.publicKeySpki,
-      receipt: input.receipt,
-      requireRiskMetric: false,
-      ...(input.verificationTime !== undefined ? { verificationTime: input.verificationTime } : {}),
-      rootCertificatePem: input.rootCertificatePem,
-    });
-  } catch {
-    throw new AppAttestVerificationError();
-  }
-}
-
 function decodeCanonicalBase64Url(value: string): Uint8Array {
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
   return Uint8Array.from(atob(normalized), (character) => character.charCodeAt(0));
@@ -763,8 +747,10 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-export function fraudReceiptRequestBody(value: string): ArrayBuffer {
-  return decodeFraudReceiptBase64(value).slice().buffer as ArrayBuffer;
+// Apple's attestationData endpoint expects the complete base64 string.
+export function fraudReceiptRequestBody(value: string): string {
+  decodeFraudReceiptBase64(value);
+  return value;
 }
 
 function decodeFraudReceiptBase64(value: string): Uint8Array {

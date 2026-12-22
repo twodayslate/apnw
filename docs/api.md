@@ -88,11 +88,12 @@ configured Apple root, certificate validity and constraints, Apple nonce,
 credential/public-key match, RP ID, AAGUID environment, zero counter, and
 distribution extensions. It stores a second-order key reference, SPKI public
 key, counter, and policy signals in APNW. The shared service retains the original
-verified enrollment evidence for reuse by other trusted service audiences. APNW sends
-the untrusted fraud receipt to Apple's matching App Attest environment, verifies
-the returned PKCS#7 signature and chain, then binds the fresh receipt's App ID,
-DER public key, and risk metric to the registered key. The latest signed receipt
-is refreshed after its `notBefore` time.
+verified enrollment evidence for reuse by other trusted service audiences.
+APNW verifies the enrollment receipt, sends its base64 encoding to Apple's
+matching App Attest environment, and verifies the fresh PKCS#7 receipt.
+Both receipts chain to Apple Root CA G3. APNW checks the App ID and extracts
+the public key from the DER certificate in field 3 to match the enrolled key.
+The latest signed receipt is refreshed after its `notBefore` time.
 
 The checked-in app policy in `src/apps.ts` rejects channel provisioning while a
 verified risk metric exceeds `maxFraudRiskMetric`. Temporary Apple,
@@ -132,6 +133,12 @@ bindingDigest = SHA256(UTF8([
 
 clientDataHash = SHA256(challengeBytes || bindingDigest)
 ```
+
+APNW accepts Apple's 37-byte assertion data with or without the AT flag.
+If present, the distribution and build extensions follow the counter.
+APNW recognizes both `validationCategory` and `bundleVersion` and their
+`apple_validation_category_01` and `apple_bundle_version_01` forms. Sending
+both names for the same property is ambiguous and fails validation.
 
 Generate the App Attest assertion with that hash, then submit:
 

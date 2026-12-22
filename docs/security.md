@@ -57,8 +57,8 @@ ciphertext; ordinary APNs payload transport is not application-level
 end-to-end encryption.
 
 Jailbroken devices and single compromised devices acting as assertion relays
-remain residual risks. APNW exchanges the untrusted attestation receipt with
-Apple, validates the returned PKCS#7 chain/signature, App ID, DER public key,
+remain residual risks. APNW exchanges the verified attestation receipt with
+Apple, validates the returned PKCS#7 chain/signature, App ID, public key,
 creation time, expiry, receipt type, and risk metric, and refreshes it using
 Durable Object alarms. A known metric above the per-app threshold blocks
 provisioning and remains blocked through refresh failures. Receipt bytes are
@@ -93,8 +93,10 @@ Changing `LOG_CORRELATION_KEY` affects only future diagnostic correlation.
 - CBOR rejects indefinite lengths, excessive depth/collection size, trailing
   data, duplicate semantic map keys, and unexpected types.
 - DER nonce parsing accepts only Apple's exact nested structure.
-- App Attest certificate trust terminates only at the configured Apple root;
-  roots supplied in the attestation object are not trusted.
+- The credential chain must terminate at the configured App Attestation root.
+  Initial and refreshed receipt signatures must chain to the separately pinned
+  Apple Root CA G3. The Worker ignores roots supplied by the client as sources
+  of trust.
 
 Each provisioning shard retains at most 512 outstanding challenges, with a
 limit of eight per key. Submitted enrollment challenges count toward both

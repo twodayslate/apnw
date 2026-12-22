@@ -10,8 +10,12 @@ For each app:
 4. Obtain separate development and production APNs key material and record the
    environment restriction used by each deployment.
 5. Create a DeviceCheck-enabled key for App Attest fraud receipts.
-6. Download Apple's App Attest root certificate from Apple's certificate
-   authority site and configure it as PEM.
+6. Set `APP_ATTEST_ROOT_CERT_PEM` to the
+   [Apple App Attestation Root CA](https://www.apple.com/certificateauthority/Apple_App_Attestation_Root_CA.pem)
+   for credential verification. The Worker pins
+   [Apple Root CA G3](https://www.apple.com/certificateauthority/AppleRootCA-G3.cer)
+   separately in `src/appattest/receipt-root.ts` for initial and refreshed
+   receipts. This requires no additional secret.
 
 Development physical-device builds use sandbox APNs and development App Attest.
 TestFlight and App Store builds use production APNs and production App Attest.

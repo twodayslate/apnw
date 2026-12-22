@@ -61,12 +61,17 @@ See [enrollment recovery](api.md#register-a-key) for the client procedure.
 Before first provisioning with that key, APNW obtains the enrollment evidence
 through the private binding and validates its own authenticator/distribution
 policy. Historical evidence is checked at the shared Worker's trusted
-enrollment timestamp. APNW then exchanges the receipt with Apple and validates
-a fresh signed fraud receipt at the current time. A shared enrollment does not
-bypass APNW's fraud threshold, environment restrictions, rate controls, or
-capability-bound challenges. Raw enrollment evidence is kept only by the
-private shared service; APNW stores its public-key/policy cache and latest
-fraud receipt.
+enrollment timestamp. The configured App Attestation root verifies the
+credential chain. APNW verifies the signed enrollment receipt against Apple
+Root CA G3. It checks the app, key, challenge hash, and any environment
+field present in the receipt. APNW sends the base64 receipt to Apple and
+verifies the refreshed receipt against the same G3 root at the current time.
+See [Apple's receipt guide](https://developer.apple.com/documentation/devicecheck/assessing-fraud-risk).
+
+A shared enrollment does not bypass APNW's fraud threshold, environment
+restrictions, rate controls, or capability-bound challenges. The shared
+Worker retains the original evidence. APNW stores its public key, policy
+cache, and latest fraud receipt.
 
 Assertions are verified and their counters advanced by the shared Worker.
 APNW additionally checks its authenticator policy and mirrors the accepted
@@ -121,7 +126,10 @@ do not require an App Attest assertion.
 
 ## Validation
 
-`npm run check` includes a two-Worker integration suite exercising shared
+`npm run check` verifies historical Apple-signed production and development
+attestations, receipts, and a signed assertion using the
+[interoperability fixtures](../test/fixtures/README.md). The two-Worker suite
+uses separate test authorities for credentials and receipts to exercise shared
 counter ordering, exact binary payloads, APNW fraud policy, historical evidence,
 enrollment retries, D1 rollback, and binding outages. `swift test
 -Xswiftc -strict-concurrency=complete` exercises the provisioning adapter and
