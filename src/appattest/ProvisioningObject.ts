@@ -77,6 +77,10 @@ interface FraudRow extends Record<string, SqlStorageValue> {
 }
 
 export class ProvisioningObject extends DurableObject<Env> {
+  // Keep the durable challenge live during the service call. A restarted
+  // object can reconcile with the shared Worker without a stranded lock.
+  private readonly pendingEnrollments = new Set<string>();
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.initializeSchema();
@@ -252,18 +256,35 @@ export class ProvisioningObject extends DurableObject<Env> {
         retryAfter: limit.retryAfter,
       };
     }
-    const challenge = this.consumeChallenge(
+    const challenge = this.findChallenge(
       input.challengeID,
       "key-attestation",
       keyReference,
     );
     if (!challenge) return { ok: false, code: "invalid_attestation" };
+    if (this.pendingEnrollments.has(input.challengeID)) {
+      return { ok: false, code: "verification_unavailable" };
+    }
+    const existing = this.localKey(keyReference);
+    this.pendingEnrollments.add(input.challengeID);
     try {
-      const existing = this.localKey(keyReference);
       await callShared(this.env, input.appID, "attest", {
         keyId: canonicalKeyID(input.keyID), challenge: new TextDecoder("utf-8", { fatal: true }).decode(decodeCanonicalBase64Url(challenge.challenge)),
         attestation: bytesToBase64(input.attestation),
       });
+    } catch (error) {
+      if (error instanceof SharedAppAttestUnavailable) return { ok: false, code: "verification_unavailable" };
+      if (!(error instanceof AppAttestVerificationError)) throw error;
+      this.deleteChallenge(input.challengeID);
+      return { ok: false, code: "invalid_attestation" };
+    } finally {
+      this.pendingEnrollments.delete(input.challengeID);
+    }
+
+    // The shared Worker has committed. A later policy lookup failure must
+    // be recovered via registration status, without resubmitting this proof.
+    this.deleteChallenge(input.challengeID);
+    try {
       const key = await this.hydratePolicyKey(input.app, input.appID, input.keyID);
       if (!key || !isProvisioningEligibleFraudStatus(key.fraud_status)) return { ok: false, code: "invalid_attestation" };
       return { ok: true, registered: !existing };
@@ -307,13 +328,15 @@ export class ProvisioningObject extends DurableObject<Env> {
         retryAfter: limit.retryAfter,
       };
     }
-    const challenge = this.consumeChallenge(
+    const challenge = this.findChallenge(
       input.challengeID,
       "channel-provision",
       keyReference,
       input.bindingDigest,
     );
-    if (!challenge) return { ok: false, code: "invalid_attestation" };
+    if (!challenge || !this.deleteChallenge(input.challengeID)) {
+      return { ok: false, code: "invalid_attestation" };
+    }
     try {
       const key = await this.hydratePolicyKey(input.app, input.appID, input.keyID);
       if (!key || key.app_id !== input.appID || !isProvisioningEligibleFraudStatus(key.fraud_status)) {
@@ -419,9 +442,9 @@ export class ProvisioningObject extends DurableObject<Env> {
     await this.assessFraud(keyReference);
   }
 
-  private consumeChallenge(
+  private findChallenge(
     challengeID: string,
-    purpose: string,
+    purpose: "key-attestation" | "channel-provision",
     keyID: string,
     bindingDigest?: string,
   ): ChallengeRow | undefined {
@@ -443,11 +466,14 @@ export class ProvisioningObject extends DurableObject<Env> {
     ) {
       return undefined;
     }
-    const update = sql.exec(
+    return row;
+  }
+
+  private deleteChallenge(challengeID: string): boolean {
+    return this.ctx.storage.sql.exec(
       "DELETE FROM challenges WHERE challenge_id = ? AND used_at IS NULL",
       challengeID,
-    );
-    return update.rowsWritten === 1 ? row : undefined;
+    ).rowsWritten === 1;
   }
 
   private takeRateLimit(

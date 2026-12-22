@@ -37,11 +37,12 @@ private actor Backend {
     var registered: Set<String> = []
     var challengeIDs: [String: String] = [:]
     var count = 0, gatewayEnrollments = 0, active = 0, maxActive = 0
-    var loseEnrollmentResponse = false, failProvision = false
+    var loseEnrollmentResponse = false, failProvision = false, enrollmentUnavailable = false
 
-    func configure(loseResponse: Bool = false, failProvision: Bool = false) {
+    func configure(loseResponse: Bool = false, failProvision: Bool = false, enrollmentUnavailable: Bool = false) {
         loseEnrollmentResponse = loseResponse
         self.failProvision = failProvision
+        self.enrollmentUnavailable = enrollmentUnavailable
     }
     func recorded() -> [URLRequest] { requests }
     func enrollmentCount() -> Int { gatewayEnrollments }
@@ -75,9 +76,14 @@ private actor Backend {
             data = try JSONSerialization.data(withJSONObject: ["challengeID": id, "challenge": challenge, "registered": registered.contains(keyId)])
         } else if url.path.hasSuffix("/app-attest/keys") {
             XCTAssertEqual(challengeIDs[try XCTUnwrap(body["challengeID"])], "attest_key")
-            registered.insert(keyId)
-            if loseEnrollmentResponse { loseEnrollmentResponse = false; throw URLError(.networkConnectionLost) }
-            status = 204
+            if enrollmentUnavailable {
+                enrollmentUnavailable = false
+                status = 503
+            } else {
+                registered.insert(keyId)
+                if loseEnrollmentResponse { loseEnrollmentResponse = false; throw URLError(.networkConnectionLost) }
+                status = 204
+            }
         } else if url.path.hasSuffix("/channel") {
             XCTAssertEqual(request.httpMethod, "PUT")
             XCTAssertEqual(challengeIDs[try XCTUnwrap(body["challengeID"])], "provision_channel")
@@ -158,6 +164,28 @@ final class APNWProvisioningClientTests: XCTestCase {
         do { _ = try await client.provision(channelCapability: channel, administratorCapability: administrator); XCTFail("Expected network error") }
         catch let error as URLError { XCTAssertEqual(error.code, .networkConnectionLost) }
         _ = try await client.provision(channelCapability: channel, administratorCapability: administrator)
+        let counts = await device.counts()
+        XCTAssertEqual(counts, [1, 1, 1])
+    }
+
+    func testEnrollmentOutageRetainsOriginalChallengeAndProofAcrossRelaunch() async throws {
+        let device = Device(), backend = Backend(), store = MemoryStore()
+        let first = try client(identity(device, store: store), backend)
+        await backend.configure(enrollmentUnavailable: true)
+        do {
+            _ = try await first.provision(channelCapability: channel, administratorCapability: administrator)
+            XCTFail("Expected enrollment to be unavailable")
+        } catch AppAttestError.server(let status, _) {
+            XCTAssertEqual(status, 503)
+        }
+        let relaunched = try client(identity(device, store: store), backend)
+        _ = try await relaunched.provision(channelCapability: channel, administratorCapability: administrator)
+        let requests = await backend.recorded()
+        let submissions = try requests.filter { $0.url?.path.hasSuffix("/app-attest/keys") == true }.map {
+            try JSONDecoder().decode([String: String].self, from: XCTUnwrap($0.httpBody))
+        }
+        XCTAssertEqual(submissions.count, 2)
+        XCTAssertEqual(submissions.first, submissions.last)
         let counts = await device.counts()
         XCTAssertEqual(counts, [1, 1, 1])
     }

@@ -18,6 +18,7 @@ await build({
     export default handler;
     export class TestProvisioningObject extends ProvisioningObject {
       policy(key) { return this.ctx.storage.sql.exec("SELECT fraud_status,assertion_counter FROM app_attest_keys WHERE key_id = ?",key).toArray()[0]; }
+      hasChallenge(id) { return this.ctx.storage.sql.exec("SELECT 1 FROM challenges WHERE challenge_id = ?", id).toArray().length === 1; }
     }` },
   bundle: true, platform: "browser", format: "esm", target: "es2022", external: ["cloudflare:workers"], outfile: ".wrangler/integration/apnw.js",
 });
@@ -43,13 +44,13 @@ function assertion(f, counter, payload) {
 const post = (worker, op, body) => worker.fetch(`https://app-attest/v1/${op}`, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ appId, audience: "gateway", ...body }),
 });
-async function withWorkers(run, { risk = 0, bind = true, historical = false } = {}) {
+async function withWorkers(run, { risk = 0, binding = "app-attest", historical = false } = {}) {
   const f = await fixture(risk, { historical });
   const provider = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "pem", type: "pkcs8" });
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{
     name: "apnw", scriptPath: ".wrangler/integration/apnw.js", modules: true, compatibilityDate: "2026-07-26",
     durableObjects: { CHANNELS: { className: "ChannelObject", useSQLite: true }, PROVISIONING: { className: "TestProvisioningObject", useSQLite: true } },
-    queueProducers: { DELIVERY_QUEUE: "delivery-test" }, serviceBindings: bind ? { APP_ATTEST: "app-attest" } : {},
+    queueProducers: { DELIVERY_QUEUE: "delivery-test" }, serviceBindings: binding ? { APP_ATTEST: binding } : {},
     bindings: { APNS_ENVIRONMENT: "development", APNS_KEY_ENVIRONMENT: "development", APP_ATTEST_ENVIRONMENT: "development", SERVICE_VERSION: "integration",
       APNS_KEY_ID: "TESTKEY123", APNS_TEAM_ID: "TESTTEAM12", APNS_KEY_P8: Buffer.from(provider).toString("base64"),
       DEVICECHECK_KEY_ID: "TESTDC1234", DEVICECHECK_KEY_P8: Buffer.from(provider).toString("base64"), APP_ATTEST_ROOT_CERT_PEM: f.root,
@@ -90,6 +91,92 @@ async function provision(mf, f, counter, mutate = false) {
     mutate ? { ...capabilityHeaders, "X-Channel-Admin-Authorization": `Bearer ${Buffer.alloc(32, 4).toString("base64url")}` } : capabilityHeaders, "PUT");
 }
 
+async function enrollment(mf, f) {
+  const start = await send(mf, "app-attest/challenge", { keyID: f.keyId, purpose: "attest_key" }, {});
+  assert.equal(start.status, 201, await start.clone().text());
+  const { challengeID, challenge, registered } = await start.json();
+  assert.equal(registered, false);
+  const body = { keyID: f.keyId, challengeID, attestationObject: f.attestation };
+  return { challengeID, challenge: Buffer.from(challenge, "base64url").toString(),
+    submit: () => send(mf, "app-attest/keys", body, {}) };
+}
+
+test("D1 rollback preserves both enrollment challenges until a definitive rejection", async () => {
+  await withWorkers(async (mf, f, db, stub) => {
+    await db.prepare("DELETE FROM app_attest_keys").run();
+    await db.prepare("DELETE FROM app_attest_evidence").run();
+    const { challengeID, challenge, submit } = await enrollment(mf, f);
+    const pending = () => db.prepare("SELECT challenge FROM app_attest_challenges WHERE challenge = ?").bind(challenge).first();
+    await db.prepare("CREATE TRIGGER offline BEFORE DELETE ON app_attest_challenges BEGIN SELECT RAISE(ABORT,'offline'); END").run();
+    assert.equal((await submit()).status, 503);
+    assert.equal(await stub.hasChallenge(challengeID), true);
+    assert.deepEqual(await pending(), { challenge });
+    await db.prepare("DROP TRIGGER offline").run();
+    // Our test CA is deliberately distinct from Apple's. The real shared Worker
+    // rejects this proof once D1 can commit the challenge consumption.
+    assert.equal((await submit()).status, 404);
+    assert.equal(await pending(), null);
+    assert.equal(await stub.hasChallenge(challengeID), false);
+  });
+});
+
+test("APNW forwards only one enrollment at a time and consumes the retry on success", { timeout: 10_000 }, async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const attempts = [];
+  let shared;
+  // Use the owned fixture for a successful enrollment. Keep key lookup and
+  // APNW's verification of the evidence and fraud receipt on their real paths.
+  const binding = async (request) => {
+    const path = new URL(request.url).pathname;
+    if (path === "/v1/challenge") return Response.json({ ok: true, registered: false, challenge: "owned enrollment test challenge" });
+    if (path !== "/v1/attest") return shared.fetch(request);
+    attempts.push(await request.json());
+    if (attempts.length === 1) {
+      entered.resolve();
+      await release.promise;
+      return Response.json({ ok: false, code: "verification_unavailable" }, { status: 503 });
+    }
+    return Response.json({ ok: true });
+  };
+  await withWorkers(async (mf, f, db, stub) => {
+    shared = await mf.getWorker("app-attest");
+    const { challengeID, submit } = await enrollment(mf, f);
+    const first = submit();
+    await entered.promise;
+    let concurrent;
+    try { concurrent = await submit(); }
+    finally { release.resolve(); }
+    assert.equal((await first).status, 503);
+    assert.equal(concurrent.status, 503);
+    assert.equal(attempts.length, 1);
+    const retry = await submit();
+    assert.equal(retry.status, 201, await retry.text());
+    assert.equal((await stub.policy(keyRef(f.keyId))).fraud_status, "accepted");
+    assert.equal(await stub.hasChallenge(challengeID), false);
+    assert.equal((await submit()).status, 404);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts[1], attempts[0]);
+  }, { binding });
+});
+
+test("a policy lookup outage after shared enrollment leaves the challenge consumed", async () => {
+  const binding = async (request) => {
+    switch (new URL(request.url).pathname) {
+      case "/v1/challenge": return Response.json({ ok: true, registered: false, challenge: "owned enrollment test challenge" });
+      case "/v1/attest": return Response.json({ ok: true });
+      case "/v1/key": return Response.json({ ok: false, code: "verification_unavailable" }, { status: 503 });
+      default: throw new Error("Unexpected binding operation");
+    }
+  };
+  await withWorkers(async (mf, f, db, stub) => {
+    const { challengeID, submit } = await enrollment(mf, f);
+    assert.equal((await submit()).status, 503);
+    assert.equal(await stub.hasChallenge(challengeID), false);
+    assert.equal((await submit()).status, 404);
+  }, { binding });
+});
+
 test("one gateway enrollment provisions APNW, applies its receipt policy, and uses one global counter", async () => {
   await withWorkers(async (mf, f, db, stub) => {
     assert.equal((await mf.dispatchFetch("https://apnw.test/health")).status, 200);
@@ -128,5 +215,5 @@ test("an unavailable binding returns 503 before APNW provisions a channel", asyn
     assert.equal((await mf.dispatchFetch("https://apnw.test/health")).status, 503);
     const response = await send(mf, "app-attest/challenge", { keyID: f.keyId, purpose: "provision_channel" });
     assert.equal(response.status, 503);
-  }, { bind: false });
+  }, { binding: null });
 });

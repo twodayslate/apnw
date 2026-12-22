@@ -10,12 +10,14 @@ the private verification endpoints.
 
 ## Server configuration
 
-Deploy the shared Worker and apply all its D1 migrations before deploying APNW.
-The compatible API is merged into `main` at
-[`27bf820fe3c100e4bb0b4c7d1a95b53e6dbf1d23`](https://github.com/twodayslate/app-attest/commit/27bf820fe3c100e4bb0b4c7d1a95b53e6dbf1d23),
-the revision pinned by the Swift packages and server integration tests. Deploy
-this revision or a compatible successor that includes these API endpoints and
-database migration `0002`.
+Apply the shared Worker's D1 migrations through `0003_verified_receipts.sql`
+and deploy the shared Worker before deploying APNW. Server integration tests
+use [`95677f3`](https://github.com/twodayslate/app-attest/commit/95677f399b6c0319c9bc7a0538b8e482bc144525).
+Use that revision or a compatible successor with atomic enrollment so a failed
+D1 write leaves the original proof retryable. The Swift package retains the
+same [`27bf820`](https://github.com/twodayslate/app-attest/commit/27bf820fe3c100e4bb0b4c7d1a95b53e6dbf1d23)
+identity dependency as gateway.
+
 Use separate development and production Workers/databases. The checked-in APNW
 bindings select `app-attest-development` and `app-attest`, respectively.
 Keep `workers_dev = false`, preview URLs disabled, and no public routes on the
@@ -49,6 +51,12 @@ independent observation/enforcement rollout and per-service policy.
 The shared Worker verifies and stores enrollment evidence, the public key,
 Apple identity, environment, and global counter. A key enrolled through gateway
 is visible when APNW returns a challenge with `registered: true`.
+
+APNW keeps the original enrollment challenge during a shared Worker outage
+without extending its expiry. If the shared Worker confirms registration,
+APNW consumes the challenge before its own policy lookup. A later lookup
+failure can be retried during provisioning with the registered key.
+See [enrollment recovery](api.md#register-a-key) for the client procedure.
 
 Before first provisioning with that key, APNW obtains the enrollment evidence
 through the private binding and validates its own authenticator/distribution
@@ -115,7 +123,7 @@ do not require an App Attest assertion.
 
 `npm run check` includes a two-Worker integration suite exercising shared
 counter ordering, exact binary payloads, APNW fraud policy, historical evidence,
-and binding outages. `swift test
+enrollment retries, D1 rollback, and binding outages. `swift test
 -Xswiftc -strict-concurrency=complete` exercises the provisioning adapter and
 shared identity. Live development and TestFlight acceptance still require a
 signed physical-device host app and real Apple credentials.

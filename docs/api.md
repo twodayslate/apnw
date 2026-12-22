@@ -68,8 +68,16 @@ Content-Type: application/json
 }
 ```
 
-The server consumes the five-minute challenge before expensive validation. Through
-the private shared Worker and APNW's policy checks, it
+Keep the key ID, challenge ID and attestation together until registration is
+confirmed. After a timeout or `503`, request an `attest_key` challenge for the
+same key to check `registered`. If true, proceed to provisioning. Otherwise
+retry the original submission with bounded backoff while its five-minute
+challenge remains valid. A new challenge ID cannot replace the original one.
+APNW accepts one in-flight enrollment per challenge and returns `503` for an
+overlapping attempt. A successful enrollment or definitive rejection consumes
+the challenge. This retry procedure applies only to enrollment.
+
+Through the private shared Worker and APNW's policy checks, the server
 verifies exactly one bounded CBOR object, the two-certificate chain to the
 configured Apple root, certificate validity and constraints, Apple nonce,
 credential/public-key match, RP ID, AAGUID environment, zero counter, and
