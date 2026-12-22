@@ -5,7 +5,7 @@ import { encodeBase64Url } from "../auth";
 import { getProviderToken } from "../apns/jwt";
 import { applySchemaMigrations } from "../storage/schema";
 import type { Env } from "../types";
-import { verifyAppAttestReceipt } from "./receipt";
+import { cachedReceiptExpired, verifyAppAttestReceipt } from "./receipt";
 import {
   AppAttestVerificationError,
   validateAssertionPolicy,
@@ -22,8 +22,11 @@ const CHALLENGE_TTL_MS = 5 * 60 * 1_000;
 const MAX_OUTSTANDING_CHALLENGES_PER_KEY = 8;
 export const MAX_OUTSTANDING_CHALLENGES_PER_SHARD = 512;
 
+class EnrollmentRequired extends Error {}
+
 export type ProvisioningFailure =
   | { ok: false; code: "invalid_attestation" }
+  | { ok: false; code: "enrollment_required" }
   | { ok: false; code: "verification_unavailable" }
   | { ok: false; code: "rate_limited"; retryAfter: number };
 
@@ -63,6 +66,7 @@ interface KeyRow extends Record<string, SqlStorageValue> {
   fraud_status: FraudStatus;
   validation_category: number | null;
   bundle_version: string | null;
+  fraud_receipt: string;
 }
 
 type FraudStatus = "accepted" | "blocked" | "error" | "pending";
@@ -156,6 +160,7 @@ export class ProvisioningObject extends DurableObject<Env> {
     }
     const challengeID = crypto.randomUUID();
     let remote: Record<string, unknown>;
+    let registered = false;
     try {
       remote = await callShared(this.env, input.appID, "challenge", {
         keyId: canonicalKeyID(input.keyID), purpose: input.purpose === "key-attestation" ? "attestation" : "assertion",
@@ -163,6 +168,19 @@ export class ProvisioningObject extends DurableObject<Env> {
       if (typeof remote.challenge !== "string" || typeof remote.registered !== "boolean" ||
           (remote.buildPolicyId !== undefined && typeof remote.buildPolicyId !== "string")) {
         throw new SharedAppAttestUnavailable();
+      }
+      registered = remote.registered;
+      if (registered) {
+        const app = getApp(input.appID);
+        if (!app) throw new AppAttestVerificationError();
+        try {
+          await this.hydratePolicyKey(app, input.appID, input.keyID);
+        } catch (error) {
+          // The shared identity replaces its hardware key through the usual
+          // enrollment flow. A temporary lookup failure must retain that key.
+          if (!(error instanceof EnrollmentRequired)) throw error;
+          registered = false;
+        }
       }
     } catch (error) {
       if (error instanceof AppAttestVerificationError) return { ok: false, code: "invalid_attestation" };
@@ -192,7 +210,7 @@ export class ProvisioningObject extends DurableObject<Env> {
       challengeID,
       challenge,
       expiresIn: CHALLENGE_TTL_MS / 1_000,
-      registered: remote.registered as boolean,
+      registered,
       ...(typeof remote.buildPolicyId === "string" && { buildPolicyId: remote.buildPolicyId }),
     };
   }
@@ -271,6 +289,7 @@ export class ProvisioningObject extends DurableObject<Env> {
       if (!key || !isProvisioningEligibleFraudStatus(key.fraud_status)) return { ok: false, code: "invalid_attestation" };
       return { ok: true, registered: !existing };
     } catch (error) {
+      if (error instanceof EnrollmentRequired) return { ok: false, code: "enrollment_required" };
       if (error instanceof AppAttestVerificationError) return { ok: false, code: "invalid_attestation" };
       if (error instanceof SharedAppAttestUnavailable) return { ok: false, code: "verification_unavailable" };
       throw error;
@@ -353,6 +372,7 @@ export class ProvisioningObject extends DurableObject<Env> {
       }
       return { ok: true, provisioned: true };
     } catch (error) {
+      if (error instanceof EnrollmentRequired) return { ok: false, code: "enrollment_required" };
       if (error instanceof SharedAppAttestUnavailable) return { ok: false, code: "verification_unavailable" };
       if (error instanceof AppAttestVerificationError) {
         return { ok: false, code: "invalid_attestation" };
@@ -363,7 +383,7 @@ export class ProvisioningObject extends DurableObject<Env> {
 
   private localKey(keyReference: string): KeyRow | undefined {
     return this.ctx.storage.sql.exec<KeyRow>(
-      `SELECT app_id, public_key_spki, assertion_counter, fraud_status, validation_category, bundle_version
+      `SELECT app_id, public_key_spki, assertion_counter, fraud_status, validation_category, bundle_version, fraud_receipt
        FROM app_attest_keys WHERE key_id = ?`, keyReference,
     ).toArray()[0];
   }
@@ -386,6 +406,12 @@ export class ProvisioningObject extends DurableObject<Env> {
     const existing = this.localKey(keyReference);
     if (existing) {
       if (existing.app_id !== appID || existing.public_key_spki !== spkiFromPem(remote.publicKey)) throw new AppAttestVerificationError();
+      // A known fraud denial stays blocked. For other keys, use the latest
+      // verified local receipt rather than the original shared enrollment.
+      let expired: boolean;
+      try { expired = cachedReceiptExpired(decodeFraudReceiptBase64(existing.fraud_receipt)); }
+      catch { throw new AppAttestVerificationError(); }
+      if (existing.fraud_status !== "blocked" && expired) throw new EnrollmentRequired();
       return existing;
     }
     const evidence = remote.evidence;
@@ -400,8 +426,9 @@ export class ProvisioningObject extends DurableObject<Env> {
       verificationTime: evidence.attested_at,
     });
     if (verified.publicKeySpki !== spkiFromPem(remote.publicKey)) throw new AppAttestVerificationError();
+    let expirationTime: number | undefined;
     try {
-      await verifyAppAttestReceipt({
+      ({ expirationTime } = await verifyAppAttestReceipt({
         type: "ATTEST",
         expectedAppID: remote.appleAppId,
         expectedPublicKeySpki: verified.publicKeySpki,
@@ -409,10 +436,13 @@ export class ProvisioningObject extends DurableObject<Env> {
         receipt: verified.receipt,
         verificationTime: evidence.attested_at,
         clientDataHash,
-      });
+      }));
     } catch {
       throw new AppAttestVerificationError();
     }
+    // Historical verification proves the original enrollment, but Apple may
+    // refuse to exchange its receipt after expiry. Do not cache an unusable key.
+    if (expirationTime !== undefined && expirationTime <= Date.now()) throw new EnrollmentRequired();
     await this.cachePolicyKey(appID, keyReference, verified);
     return this.localKey(keyReference);
   }

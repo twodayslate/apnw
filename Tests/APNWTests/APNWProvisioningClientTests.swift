@@ -35,6 +35,8 @@ private actor MemoryStore: AppAttestKeyStore {
 private actor Backend {
     var requests: [URLRequest] = []
     var registered: Set<String> = []
+    var expiredReceipts: Set<String> = []
+    func expireReceipt(_ keyId: String) { expiredReceipts.insert(keyId) }
     var denyBuild = false
     func setBuildDenied(_ denied: Bool) { denyBuild = denied }
     var challengeIDs: [String: String] = [:]
@@ -76,7 +78,7 @@ private actor Backend {
             let challenge = Data("apnw-challenge-\(count)".utf8).base64EncodedString()
                 .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
             data = try JSONSerialization.data(withJSONObject: [
-                "challengeID": id, "challenge": challenge, "registered": registered.contains(keyId),
+                "challengeID": id, "challenge": challenge, "registered": registered.contains(keyId) && !expiredReceipts.contains(keyId),
                 // The verifier switches to strict after issuing the first challenge.
                 "buildPolicyId": denyBuild && count > 1 ? "strict" : "default",
             ])
@@ -164,6 +166,23 @@ final class APNWProvisioningClientTests: XCTestCase {
         let counts = await device.counts(), concurrency = await backend.maximumConcurrentSends()
         XCTAssertEqual(counts, [1, 1, 2])
         XCTAssertEqual(concurrency, 1)
+    }
+
+    func testExpiredAPNWReceiptReplacesSharedIdentityOnceAndGatewayReusesIt() async throws {
+        let device = Device(), backend = Backend(), store = MemoryStore()
+        let identity = try identity(device, store: store)
+        let endpoint = gateway(backend)
+        let original = try await identity.withAssertion(using: endpoint, payload: { Data($0.utf8) }, send: { try await backend.gatewaySend($0) })
+        await backend.expireReceipt(original)
+        let apnw = try client(identity, backend)
+        _ = try await apnw.provision(channelCapability: channel, administratorCapability: administrator)
+        let relaunched = try self.identity(device, store: store)
+        let replacement = try await relaunched.withAssertion(using: endpoint, payload: { Data($0.utf8) }, send: { try await backend.gatewaySend($0) })
+        XCTAssertNotEqual(original, replacement)
+        let counts = await device.counts(), requests = await backend.recorded(), gatewayEnrollments = await backend.enrollmentCount()
+        XCTAssertEqual(counts, [2, 2, 3])
+        XCTAssertEqual(requests.filter { $0.url?.path.hasSuffix("/app-attest/keys") == true }.count, 1)
+        XCTAssertEqual(gatewayEnrollments, 1)
     }
 
     func testNestedBuildDenialSurvivesRelaunchUntilPolicyChanges() async throws {

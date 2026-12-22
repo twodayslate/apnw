@@ -27,6 +27,7 @@ await build({
     export default handler;
     export class TestProvisioningObject extends ProvisioningObject {
       policy(key) { return this.ctx.storage.sql.exec("SELECT fraud_status,assertion_counter FROM app_attest_keys WHERE key_id = ?",key).toArray()[0]; }
+      markFraudError(key) { this.ctx.storage.sql.exec("UPDATE app_attest_keys SET fraud_status = 'error' WHERE key_id = ?",key); }
       hasChallenge(id) { return this.ctx.storage.sql.exec("SELECT 1 FROM challenges WHERE challenge_id = ?", id).toArray().length === 1; }
       challenges(key) { return this.ctx.storage.sql.exec("SELECT challenge_id, expires_at FROM challenges WHERE key_id = ?", key).toArray(); }
       restart() { this.ctx.abort("test restart"); }
@@ -57,8 +58,9 @@ function assertion(f, counter, payload, { flags = 0x40, extensions } = {}) {
 const post = (worker, op, body) => worker.fetch(`https://app-attest/v1/${op}`, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ appId, audience: "gateway", ...body }),
 });
-async function withWorkers(run, { risk = 0, binding = "app-attest", historical = false } = {}) {
-  const f = await fixture(risk, { historical });
+async function withWorkers(run, { risk = 0, binding = "app-attest", historical = false, expiredReceipt = false, receiptStatus = 200 } = {}) {
+  const f = await fixture(risk, { historical, expiredReceipt });
+  f.receiptRequests = [];
   const provider = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "pem", type: "pkcs8" });
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{
     name: "apnw", scriptPath: ".wrangler/integration/apnw.js", modules: true, compatibilityDate: "2026-07-26",
@@ -70,9 +72,10 @@ async function withWorkers(run, { risk = 0, binding = "app-attest", historical =
       LOG_CORRELATION_KEY: Buffer.alloc(32, 3).toString("base64url"), LOG_SAMPLE_RATE: "0" },
     outboundService: async (request) => {
       const body = await request.text();
+      f.receiptRequests.push(body);
       if (request.method !== "POST" || request.url !== "https://data-development.appattest.apple.com/v1/attestationData" ||
           body !== f.initialReceipt) return new Response(null, { status: 400 });
-      return new Response(f.receipt);
+      return new Response(f.receipt, { status: receiptStatus });
     },
   }, {
     name: "app-attest", scriptPath: ".wrangler/integration/attest.js", modules: true,
@@ -97,13 +100,14 @@ async function withWorkers(run, { risk = 0, binding = "app-attest", historical =
 const send = (mf, resource, body, headers = capabilityHeaders, method = "POST") => mf.dispatchFetch(`https://apnw.test/v1/apps/${appId}/${resource}`, {
   method, headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
 });
-async function provision(mf, f, counter, { mutate = false, ...options } = {}) {
+async function provision(mf, f, counter, { mutate = false, expectedRegistered = true, beforeSend, ...options } = {}) {
   const response = await send(mf, "app-attest/challenge", { keyID: f.keyId, purpose: "provision_channel" });
   assert.equal(response.status, 201, await response.clone().text());
   const challenge = await response.json();
-  assert.equal(challenge.registered, true);
+  assert.equal(challenge.registered, expectedRegistered);
   const binding = sha256(["apnw-provision-binding-v1", "PUT", "provision_channel", "development", appId,
     sha256(Buffer.from(cap, "base64url")).toString("hex"), sha256(Buffer.from(admin, "base64url")).toString("hex")].join("\n"));
+  if (beforeSend) await beforeSend();
   return send(mf, "channel", { keyID: f.keyId, challengeID: challenge.challengeID,
     assertion: assertion(f, counter, Buffer.concat([Buffer.from(challenge.challenge, "base64url"), binding]), options) },
     mutate ? { ...capabilityHeaders, "X-Channel-Admin-Authorization": `Bearer ${Buffer.alloc(32, 4).toString("base64url")}` } : capabilityHeaders, "PUT");
@@ -313,6 +317,9 @@ test("shared enrollment does not bypass APNW's verified fraud-risk threshold", a
     assert.equal((await provision(mf, f, 1)).status, 404);
     assert.equal((await stub.policy(keyRef(f.keyId))).fraud_status, "blocked");
     assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 0);
+    // Receipt expiry must not turn a known fraud denial into a key rotation.
+    await stub.setClock(f.receiptExpiresAt);
+    assert.equal((await provision(mf, f, 1)).status, 404);
   }, { risk: 100 });
 });
 
@@ -322,6 +329,56 @@ test("historical enrollment evidence is verified at enrollment time and fraud re
     assert.equal((await stub.policy(keyRef(f.keyId))).fraud_status, "accepted");
     assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 1);
   }, { historical: true });
+});
+
+test("expired gateway enrollment receipts request fresh enrollment before Apple exchange", async () => {
+  await withWorkers(async (mf, f, db, stub) => {
+    // An old proof still verifies at enrollment time, but its receipt can no
+    // longer be exchanged. Keeping registered=true would strand this identity.
+    for (const counter of [1, 2]) {
+      const response = await provision(mf, f, counter, { expectedRegistered: false });
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).error.code, "enrollment_required");
+    }
+    const shared = await mf.getWorker("app-attest");
+    const status = await (await post(shared, "challenge", { keyId: f.keyId, purpose: "assertion", audience: "apnw" })).json();
+    assert.equal(status.registered, true);
+    assert.equal(await stub.policy(keyRef(f.keyId)), undefined);
+    assert.equal(f.receiptRequests.length, 0);
+    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 0);
+  }, { expiredReceipt: true, receiptStatus: 404 });
+});
+
+test("APNW uses the latest cached receipt and recovers after its expiry across restart", async () => {
+  await withWorkers(async (mf, f, db, stub) => {
+    assert.equal((await provision(mf, f, 1)).status, 201);
+    // Original ATTEST is now expired; the refreshed receipt remains valid.
+    await stub.setClock(Date.now() + 24 * 86_400_000);
+    assert.equal((await provision(mf, f, 2)).status, 200);
+    await stub.markFraudError(keyRef(f.keyId));
+    await stub.restart().catch(() => {});
+    const namespace = await mf.getDurableObjectNamespace("PROVISIONING", "apnw");
+    const restarted = namespace.get(namespace.idFromName(shardName(f.keyId)));
+    await restarted.setClock(f.receiptExpiresAt - 1);
+    const response = await provision(mf, f, 3, {
+      beforeSend: () => restarted.setClock(f.receiptExpiresAt),
+    });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).error.code, "enrollment_required");
+    assert.equal((await provision(mf, f, 4, { expectedRegistered: false })).status, 409);
+    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 2);
+    assert.equal(f.receiptRequests.length, 1);
+  }, { historical: true });
+});
+
+test("a transient Apple receipt outage retains the shared key", async () => {
+  await withWorkers(async (mf, f, db, stub) => {
+    assert.equal((await provision(mf, f, 1)).status, 201);
+    assert.equal((await stub.policy(keyRef(f.keyId))).fraud_status, "pending");
+    assert.equal((await provision(mf, f, 2)).status, 200);
+    assert.equal(f.receiptRequests.length, 1);
+    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 2);
+  }, { receiptStatus: 503 });
 });
 
 test("an unavailable binding returns 503 before APNW provisions a channel", async () => {

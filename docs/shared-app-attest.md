@@ -57,7 +57,7 @@ APNW consumes the challenge before its own policy lookup. A later lookup
 failure can be retried during provisioning with the registered key.
 See [enrollment recovery](api.md#register-a-key) for the client procedure.
 
-Before first provisioning with that key, APNW obtains the enrollment evidence
+When checking an existing key's registration, APNW obtains the enrollment evidence
 through the private binding and validates its own authenticator/distribution
 policy. Historical evidence is checked at the shared Worker's trusted
 enrollment timestamp. The configured App Attestation root verifies the
@@ -66,6 +66,19 @@ Root CA G3. It checks the app, key, challenge hash, and any environment
 field present in the receipt. APNW sends the base64 receipt to Apple and
 verifies the refreshed receipt against the same G3 root at the current time.
 See [Apple's receipt guide](https://developer.apple.com/documentation/devicecheck/assessing-fraud-risk).
+
+If the original receipt expired before first APNW use, APNW returns
+`registered: false` so the shared Swift identity creates and enrolls a replacement
+key. For cached keys, APNW checks the latest verified receipt; expiry of the
+original receipt alone does not replace a key whose refreshed receipt is valid.
+The replacement persists for gateway and APNW to reuse. Shared-service outages
+and unexpired receipt exchange failures retain the existing key. Known fraud
+denials remain blocked when their receipt expires.
+
+If a receipt expires between challenge issuance and provisioning, APNW returns
+`409` with `error.code: "enrollment_required"`. Start provisioning again with a
+fresh challenge. Swift returns that HTTP response normally and does not replay
+the provisioning transmission automatically.
 
 A shared enrollment does not bypass APNW's fraud threshold, environment
 restrictions, rate controls, or capability-bound challenges. The shared

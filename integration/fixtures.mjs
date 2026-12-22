@@ -25,14 +25,14 @@ const base64 = (data) => Buffer.from(data).toString("base64");
 const receiptCAKeys = await pair();
 const receiptCA = await X509CertificateGenerator.createSelfSigned({
   name: "CN=APNW Test Receipt Root", serialNumber: "10", keys: receiptCAKeys, signingAlgorithm: algorithm,
-  notBefore: new Date(Date.now() - 9 * 86_400_000), notAfter: new Date(Date.now() + 86_400_000),
+  notBefore: new Date(Date.now() - 40 * 86_400_000), notAfter: new Date(Date.now() + 86_400_000),
   extensions: [new BasicConstraintsExtension(true, 0, true), new KeyUsagesExtension(KeyUsageFlags.keyCertSign, true)],
 }, crypto);
 export const receiptRootBase64 = base64(receiptCA.rawData);
 
-export async function fixture(risk = 0, { historical = false } = {}) {
+export async function fixture(risk = 0, { historical = false, expiredReceipt = false } = {}) {
   const rootKeys = await pair(), intermediateKeys = await pair(), keys = await pair();
-  const now = Date.now(), attestedAt = now - (historical ? 7 * 86_400_000 : 0);
+  const now = Date.now(), attestedAt = now - (expiredReceipt ? 31 : historical ? 7 : 0) * 86_400_000;
   const validity = { notBefore: new Date(attestedAt - 60_000), notAfter: new Date(attestedAt + 86_400_000) };
   const caValidity = { notBefore: new Date(attestedAt - 86_400_000), notAfter: new Date(now + 365 * 86_400_000) };
   const root = await X509CertificateGenerator.createSelfSigned({
@@ -95,5 +95,6 @@ export async function fixture(risk = 0, { historical = false } = {}) {
     ["attStmt", new Map([["x5c", [new Uint8Array(leaf.rawData), new Uint8Array(intermediate.rawData)]], ["receipt", initialReceipt]])],
   ]));
   return { keys, keyId, spki, clientDataHash: base64(clientDataHash), attestation: base64(attestation),
-    root: root.toString("pem"), initialReceipt: base64(initialReceipt), receipt: base64(await receipt("RECEIPT")), attestedAt };
+    root: root.toString("pem"), initialReceipt: base64(initialReceipt), receipt: base64(await receipt("RECEIPT")),
+    attestedAt, receiptExpiresAt: now + 30 * 86_400_000 };
 }

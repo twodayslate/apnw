@@ -42,18 +42,7 @@ type ReceiptInput = {
 export async function verifyAppAttestReceipt(input: ReceiptInput): Promise<AppAttestReceiptClaims> {
   const now = input.type === "ATTEST" ? input.verificationTime : Date.now();
   if (!Number.isFinite(now)) throw new Error("Invalid receipt verification time");
-  const receiptAsn = asn1js.fromBER(asArrayBuffer(input.receipt));
-  if (receiptAsn.offset !== input.receipt.byteLength) {
-    throw new Error("Invalid App Attest receipt");
-  }
-  const contentInfo = new ContentInfo({ schema: receiptAsn.result });
-  if (contentInfo.contentType !== id_ContentType_SignedData) {
-    throw new Error("Invalid App Attest receipt");
-  }
-  const signedData = new SignedData({ schema: contentInfo.content });
-  const { eContent, eContentType } = signedData.encapContentInfo;
-  if (eContentType !== id_ContentType_Data || !(eContent instanceof asn1js.OctetString) ||
-      signedData.signerInfos.length !== 1) throw new Error("Invalid App Attest receipt");
+  const { signedData, payload } = readReceipt(input.receipt);
   const verified = await signedData.verify({
     signer: 0,
     checkDate: new Date(now),
@@ -62,7 +51,6 @@ export async function verifyAppAttestReceipt(input: ReceiptInput): Promise<AppAt
     passedWhenNotRevValues: true,
   });
   if (!verified) throw new Error("Invalid App Attest receipt");
-  const payload = new Uint8Array(eContent.getValue());
   const claims = parseAppAttestReceiptPayload(payload);
   const expectedEnvironment = input.environment === "development" ? "sandbox" : "production";
   if (
@@ -83,6 +71,26 @@ export async function verifyAppAttestReceipt(input: ReceiptInput): Promise<AppAt
     throw new Error("Invalid App Attest receipt");
   }
   return claims;
+}
+
+// Only inspect receipts already verified before insertion into APNW's policy cache.
+// This determines when enrollment must be replaced; it never grants access.
+export function cachedReceiptExpired(receipt: Uint8Array): boolean {
+  const { payload } = readReceipt(receipt);
+  const { expirationTime } = parseAppAttestReceiptPayload(payload);
+  return expirationTime !== undefined && expirationTime <= Date.now();
+}
+
+function readReceipt(receipt: Uint8Array): { signedData: SignedData; payload: Uint8Array } {
+  const receiptAsn = asn1js.fromBER(asArrayBuffer(receipt));
+  if (receiptAsn.offset !== receipt.byteLength) throw new Error("Invalid App Attest receipt");
+  const contentInfo = new ContentInfo({ schema: receiptAsn.result });
+  if (contentInfo.contentType !== id_ContentType_SignedData) throw new Error("Invalid App Attest receipt");
+  const signedData = new SignedData({ schema: contentInfo.content });
+  const { eContent, eContentType } = signedData.encapContentInfo;
+  if (eContentType !== id_ContentType_Data || !(eContent instanceof asn1js.OctetString) ||
+      signedData.signerInfos.length !== 1) throw new Error("Invalid App Attest receipt");
+  return { signedData, payload: new Uint8Array(eContent.getValue()) };
 }
 
 export function parseAppAttestReceiptPayload(

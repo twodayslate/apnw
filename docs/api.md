@@ -55,6 +55,10 @@ Content-Type: application/json
    `registered`, plus an optional opaque `buildPolicyId` for enrollment.
    If `registered` is true, reuse the enrollment and skip directly
    to provisioning with a fresh `provision_channel` challenge.
+   For a previously confirmed enrollment, `registered: false` requires a new
+   hardware key and enrollment. APNW requests this when the latest available
+   verified fraud receipt has expired. The shared Swift identity handles the
+   replacement and persists it for both gateway and APNW.
 4. Pass that digest to `attestKey(_:clientDataHash:)`.
 5. Submit:
 
@@ -102,6 +106,10 @@ matching App Attest environment, and verifies the fresh PKCS#7 receipt.
 Both receipts chain to Apple Root CA G3. APNW checks the App ID and extracts
 the public key from the DER certificate in field 3 to match the enrolled key.
 The latest signed receipt is refreshed after its `notBefore` time.
+If it expires between challenge issuance and provisioning, the server returns
+`409` with `error.code: "enrollment_required"`. Start provisioning again with a
+fresh challenge; the Swift client returns the response without automatically
+replaying the provisioning transmission.
 
 The checked-in app policy in `src/apps.ts` rejects channel provisioning while a
 verified risk metric exceeds `maxFraudRiskMetric`. Temporary Apple,
