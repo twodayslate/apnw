@@ -97,8 +97,7 @@ fixed outbound request to Apple.
   fallback alerts.
 - `src/appattest/` — shared verification adapter, bounded authenticator and
   receipt parsing, challenge/capability binding, and APNW fraud policy cache.
-- `Sources/APNW/` — Swift channel-provisioning client using
-  `SwiftGateway.AppAttestIdentity` from [gateway-swift](https://github.com/twodayslate/gateway-swift).
+- [gateway-swift](https://github.com/twodayslate/gateway-swift) — Swift channel-provisioning client and shared App Attest identity. Client implementation and tests live in that repository.
 - `src/channel/` — registration, idempotency, outbox, delivery, cleanup, and
   tombstones.
 
@@ -164,7 +163,6 @@ dictionary. The complete APNs payload is limited to 4,096 bytes.
 ```bash
 npm run check
 npx wrangler deploy --dry-run
-swift test -Xswiftc -strict-concurrency=complete
 ```
 
 The Worker-runtime suite covers:

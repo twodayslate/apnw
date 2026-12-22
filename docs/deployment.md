@@ -44,6 +44,20 @@ Cloudflare before deployment and ensure there is no DNS origin or alternate
 route that bypasses the Worker. Keep preview URLs and unrelated routes disabled.
 HSTS is also returned by the Worker.
 
+Cloudflare Workers Builds deploys `twodayslate/apnw` pushes to `main` to
+`apnw-prod` at `https://apnw.gateway-service.app`. Use root `/`, build command
+`npm run check`, and deploy command `npm run deploy:production`, with Node 24
+or later. The deploy script stamps the exact Git commit into `SERVICE_VERSION`
+and checks production `/health` for that same version and readiness afterward.
+GitHub Actions validates the service and both bundles; Cloudflare owns the
+production deploy. Keep Preview builds disabled for this production Worker.
+
+The Apple client lives entirely in
+[SwiftGateway](https://github.com/twodayslate/gateway-swift). This repository
+contains only the service; see the SDK's
+[notification guide](https://github.com/twodayslate/gateway-swift/blob/main/docs/notifications.md)
+for installation and client migration.
+
 Use phishing-resistant maintainer MFA, least-privilege Cloudflare roles, and a
 CI token restricted to this Worker and its required resources.
 
@@ -90,7 +104,6 @@ deployment; do not place the threshold in an unreviewed runtime secret.
 ```bash
 npm ci
 npm run check
-swift test -Xswiftc -strict-concurrency=complete
 npx wrangler deploy --dry-run
 ```
 

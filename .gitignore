@@ -9,5 +9,3 @@ coverage/
 *.pem
 load-fixtures*.json
 .DS_Store
-.build/
-.swiftpm/

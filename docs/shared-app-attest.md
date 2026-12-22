@@ -100,52 +100,12 @@ not enabled for APNW provisioning.
 
 ## Swift clients
 
-Add this repository's `APNW` Swift package product. It depends on
-[SwiftGateway](https://github.com/twodayslate/gateway-swift), which owns the shared
-`AppAttestIdentity`; the App Attest Worker is not a Swift dependency. APNW
-re-exports SwiftGateway, so APNW-only apps can create the identity with
-`import APNW`. It supports iOS 15+,
-macOS 12+, tvOS 15+, and watchOS 9+ at the API level; DeviceCheck determines
-runtime App Attest support. Share an identity with gateway:
-
-```swift
-import SwiftGateway
-import APNW
-
-let identity = try AppAttestIdentity(
-    appId: "chain_of_custody",
-    scope: "twodayslate.production"
-)
-let gateway = try GatewayClient(
-    gateway: URL(string: "https://gateway.example.com")!,
-    appId: identity.appId,
-    identity: identity
-)
-let notifications = try APNWProvisioningClient(
-    baseURL: URL(string: "https://apnw.example.com")!,
-    identity: identity,
-    environment: .production
-)
-let (data, response) = try await notifications.provision(
-    channelCapability: channelCapability,
-    administratorCapability: administratorCapability
-)
-guard (response as? HTTPURLResponse)?.statusCode == 201 else {
-    // Handle APNW's response before retaining the new channel.
-    return
-}
-```
-
-Recreate the identity with the same scope/app ID after launch, and use a
-different scope for development. Enrollment, signing, and sending are serialized
-across both clients in the main app. Each channel still needs an independent
-pair of capabilities. The APNW client has no unsigned fallback and does not
-automatically retry a failed provisioning transmission.
-
-SwiftGateway documents
-[pending enrollment recovery](https://github.com/twodayslate/gateway-swift/blob/main/docs/app-attest.md).
-Other APNW operations continue to use their existing capability protocol and
-do not require an App Attest assertion.
+Use the `SwiftGateway` product from [gateway-swift](https://github.com/twodayslate/gateway-swift).
+It contains `APNWProvisioningClient`, `GatewayClient`, and `AppAttestIdentity`.
+Pass the same persistent identity to both clients to share one enrollment.
+See the [notification integration guide](https://github.com/twodayslate/gateway-swift/blob/main/docs/notifications.md)
+and [identity recovery](https://github.com/twodayslate/gateway-swift/blob/main/docs/app-attest.md).
+This repository contains the Worker service and its HTTP protocol.
 
 ## Validation
 
@@ -154,7 +114,6 @@ attestations, receipts, and a signed assertion using the
 [interoperability fixtures](../test/fixtures/README.md). The two-Worker suite
 uses separate test authorities for credentials and receipts to exercise shared
 counter ordering, exact binary payloads, APNW fraud policy, historical evidence,
-enrollment retries, D1 rollback, and binding outages. `swift test
--Xswiftc -strict-concurrency=complete` exercises the provisioning adapter and
-shared identity. Live development and TestFlight acceptance still require a
+enrollment retries, D1 rollback, and binding outages. SwiftGateway tests exercise
+the provisioning adapter and shared identity. Live development and TestFlight acceptance still require a
 signed physical-device host app and real Apple credentials.
