@@ -72,12 +72,18 @@ public actor APNWProvisioningClient {
             let (data, _) = try await Self.call(baseURL: baseURL, appId: appId, resource: "app-attest/challenge", method: "POST",
                                                body: ["keyID": keyId, "purpose": purpose == .attestation ? "attest_key" : "provision_channel"],
                                                headers: purpose == .assertion ? headers : [:], transport: transport)
-            struct Challenge: Decodable { let challengeID: String; let challenge: String; let registered: Bool }
+            struct Challenge: Decodable {
+                let challengeID: String
+                let challenge: String
+                let registered: Bool
+                let buildPolicyId: String?
+            }
             let value = try JSONDecoder().decode(Challenge.self, from: data)
             guard UUID(uuidString: value.challengeID) != nil,
                   let bytes = Data(base64Encoded: Self.paddedBase64(value.challenge)),
                   let challenge = String(data: bytes, encoding: .utf8) else { throw APNWProvisioningError.invalidServerResponse }
-            return AppAttestChallenge(challenge: challenge, registered: value.registered, id: value.challengeID)
+            return AppAttestChallenge(challenge: challenge, registered: value.registered, id: value.challengeID,
+                                      buildPolicyId: value.buildPolicyId)
         }, attest: { keyId, challenge, proof in
             guard let id = challenge.id else { throw APNWProvisioningError.invalidServerResponse }
             do {
@@ -112,7 +118,9 @@ public actor APNWProvisioningClient {
         guard let http = response as? HTTPURLResponse else { throw APNWProvisioningError.invalidServerResponse }
         if requireSuccess && !(200..<300).contains(http.statusCode) {
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            throw AppAttestError.server(status: http.statusCode, code: object?["code"] as? String)
+            let error = object?["error"] as? [String: Any]
+            let code = error?["code"] as? String ?? object?["code"] as? String
+            throw AppAttestError.server(status: http.statusCode, code: code)
         }
         return (data, response)
     }

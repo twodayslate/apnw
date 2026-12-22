@@ -52,7 +52,8 @@ Content-Type: application/json
 3. Decode the returned unpadded-base64url `challenge` and calculate
    `SHA256(challengeBytes)`.
    The response includes `challengeID`, `challenge`, `expiresIn: 300`, and
-   `registered`. If `registered` is true, reuse the enrollment and skip directly
+   `registered`, plus an optional opaque `buildPolicyId` for enrollment.
+   If `registered` is true, reuse the enrollment and skip directly
    to provisioning with a fresh `provision_channel` challenge.
 4. Pass that digest to `attestKey(_:clientDataHash:)`.
 5. Submit:
@@ -76,6 +77,12 @@ challenge remains valid. A new challenge ID cannot replace the original one.
 APNW accepts one in-flight enrollment per challenge and returns `503` for an
 overlapping attempt. A successful enrollment or definitive rejection consumes
 the challenge. This retry procedure applies only to enrollment.
+
+When the shared Worker verifies the proof but excludes the build, APNW returns
+HTTP `403` with `error.code` set to `build_not_allowed`. Discard the consumed
+proof and persist the denial. Check registration on later requests and wait for
+an app, OS or `buildPolicyId` change before generating a new key. Invalid
+enrollment evidence still receives an opaque `404`.
 
 Registration checks preserve pending enrollment challenges without extending
 their expiry. Each key can have eight outstanding challenges. If all eight

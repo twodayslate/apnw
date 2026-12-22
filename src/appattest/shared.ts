@@ -2,6 +2,7 @@ import type { Env } from "../types";
 import { AppAttestVerificationError } from "./verifier";
 
 export class SharedAppAttestUnavailable extends Error {}
+export class SharedBuildNotAllowed extends AppAttestVerificationError {}
 
 export interface SharedKey {
   ok: true;
@@ -33,6 +34,9 @@ export async function callShared(
     }
   } catch { throw new SharedAppAttestUnavailable(); }
   if (!response.ok) {
+    if (operation === "attest" && response.status === 403 && result.code === "build_not_allowed") {
+      throw new SharedBuildNotAllowed();
+    }
     if (operation === "key" && result.code === "unknown_key") return result;
     throw new AppAttestVerificationError();
   }

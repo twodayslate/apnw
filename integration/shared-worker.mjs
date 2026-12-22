@@ -112,12 +112,30 @@ async function provision(mf, f, counter, { mutate = false, ...options } = {}) {
 async function enrollment(mf, f) {
   const start = await send(mf, "app-attest/challenge", { keyID: f.keyId, purpose: "attest_key" }, {});
   assert.equal(start.status, 201, await start.clone().text());
-  const { challengeID, challenge, registered } = await start.json();
+  const { challengeID, challenge, registered, buildPolicyId } = await start.json();
   assert.equal(registered, false);
   const body = { keyID: f.keyId, challengeID, attestationObject: f.attestation };
-  return { challengeID, challenge: Buffer.from(challenge, "base64url").toString(),
+  return { challengeID, buildPolicyId, challenge: Buffer.from(challenge, "base64url").toString(),
     submit: () => send(mf, "app-attest/keys", body, {}) };
 }
+
+test("APNW preserves verified build denials and consumes the local enrollment challenge", async () => {
+  const binding = async (request) => {
+    if (new URL(request.url).pathname === "/v1/challenge") {
+      return Response.json({ ok: true, registered: false, challenge: crypto.randomUUID(), buildPolicyId: "policy-1" });
+    }
+    return Response.json({ ok: false, code: "build_not_allowed" }, { status: 403 });
+  };
+  await withWorkers(async (mf, f, _db, stub) => {
+    const { buildPolicyId, challengeID, submit } = await enrollment(mf, f);
+    assert.equal(buildPolicyId, "policy-1");
+    const response = await submit();
+    assert.equal(response.status, 403);
+    assert.equal((await response.json()).error.code, "build_not_allowed");
+    assert.equal(await stub.hasChallenge(challengeID), false);
+    assert.equal((await submit()).status, 404);
+  }, { binding });
+});
 
 test("D1 rollback preserves both enrollment challenges until a definitive rejection", async () => {
   await withWorkers(async (mf, f, db, stub) => {

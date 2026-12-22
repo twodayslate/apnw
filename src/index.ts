@@ -265,6 +265,7 @@ async function route(
         challenge: result.challenge,
         expiresIn: result.expiresIn,
         registered: result.registered,
+        buildPolicyId: result.buildPolicyId,
       },
       { outcome: "challenge_issued", httpStatus: 201 },
       201,
@@ -729,9 +730,10 @@ function mutationFailure(result: {
 
 function provisioningFailure(result: {
   ok: false;
-  code: "invalid_attestation" | "rate_limited" | "verification_unavailable";
+  code: "invalid_attestation" | "build_not_allowed" | "rate_limited" | "verification_unavailable";
   retryAfter?: number;
 }): Completed {
+  if (result.code === "build_not_allowed") return error(403, "build_not_allowed", "App build not allowed", "attestation_rejected");
   if (result.code === "verification_unavailable") return error(503, "unavailable", "Service unavailable", "attestation_unavailable");
   return result.code === "rate_limited"
     ? error(

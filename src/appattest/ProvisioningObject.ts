@@ -1,4 +1,4 @@
-import { callShared, canonicalKeyID, spkiFromPem, SharedAppAttestUnavailable, type SharedKey } from "./shared";
+import { callShared, canonicalKeyID, spkiFromPem, SharedAppAttestUnavailable, SharedBuildNotAllowed, type SharedKey } from "./shared";
 import { DurableObject } from "cloudflare:workers";
 import { getApp, type AppConfig } from "../apps";
 import { encodeBase64Url } from "../auth";
@@ -34,11 +34,13 @@ export type ChallengeResult =
       challenge: string;
       expiresIn: number;
       registered: boolean;
+      buildPolicyId?: string;
     }
   | ProvisioningFailure;
 
 export type KeyRegistrationResult =
   | { ok: true; registered: boolean }
+  | { ok: false; code: "build_not_allowed" }
   | ProvisioningFailure;
 
 export type ProvisionResult =
@@ -158,7 +160,10 @@ export class ProvisioningObject extends DurableObject<Env> {
       remote = await callShared(this.env, input.appID, "challenge", {
         keyId: canonicalKeyID(input.keyID), purpose: input.purpose === "key-attestation" ? "attestation" : "assertion",
       });
-      if (typeof remote.challenge !== "string" || typeof remote.registered !== "boolean") throw new SharedAppAttestUnavailable();
+      if (typeof remote.challenge !== "string" || typeof remote.registered !== "boolean" ||
+          (remote.buildPolicyId !== undefined && typeof remote.buildPolicyId !== "string")) {
+        throw new SharedAppAttestUnavailable();
+      }
     } catch (error) {
       if (error instanceof AppAttestVerificationError) return { ok: false, code: "invalid_attestation" };
       return { ok: false, code: "verification_unavailable" };
@@ -188,6 +193,7 @@ export class ProvisioningObject extends DurableObject<Env> {
       challenge,
       expiresIn: CHALLENGE_TTL_MS / 1_000,
       registered: remote.registered as boolean,
+      ...(typeof remote.buildPolicyId === "string" && { buildPolicyId: remote.buildPolicyId }),
     };
   }
 
@@ -249,6 +255,7 @@ export class ProvisioningObject extends DurableObject<Env> {
       if (error instanceof SharedAppAttestUnavailable) return { ok: false, code: "verification_unavailable" };
       if (!(error instanceof AppAttestVerificationError)) throw error;
       this.deleteChallenge(input.challengeID);
+      if (error instanceof SharedBuildNotAllowed) return { ok: false, code: "build_not_allowed" };
       return { ok: false, code: "invalid_attestation" };
     } finally {
       this.enrollmentsInFlight.delete(input.challengeID);

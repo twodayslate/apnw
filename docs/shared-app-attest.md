@@ -11,12 +11,11 @@ the private verification endpoints.
 ## Server configuration
 
 Apply the shared Worker's D1 migrations through `0003_verified_receipts.sql`
-and deploy the shared Worker before deploying APNW. Server integration tests
-use [`95677f3`](https://github.com/twodayslate/app-attest/commit/95677f399b6c0319c9bc7a0538b8e482bc144525).
-Use that revision or a compatible successor with atomic enrollment so a failed
-D1 write leaves the original proof retryable. The Swift package retains the
-same [`27bf820`](https://github.com/twodayslate/app-attest/commit/27bf820fe3c100e4bb0b4c7d1a95b53e6dbf1d23)
-identity dependency as gateway.
+and deploy the shared Worker before deploying APNW. The integration tests
+and Swift package use the same [`b684dcb`](https://github.com/twodayslate/app-attest/commit/b684dcbc19d9a0c6827bfedfa07c3bd6b71d62c9)
+revision as Gateway. Use that revision or a compatible successor with atomic
+enrollment and distinct build denials. Deploy both public adapters before
+requiring build extensions or adding an allowlist.
 
 Use separate development and production Workers/databases. The checked-in APNW
 bindings select `app-attest-development` and `app-attest`, respectively.

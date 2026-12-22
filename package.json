@@ -19,7 +19,7 @@
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.18.8",
     "@cloudflare/workers-types": "5.20260726.1",
-    "@twodayslate/app-attest": "https://codeload.github.com/twodayslate/app-attest/tar.gz/95677f399b6c0319c9bc7a0538b8e482bc144525",
+    "@twodayslate/app-attest": "https://codeload.github.com/twodayslate/app-attest/tar.gz/b684dcbc19d9a0c6827bfedfa07c3bd6b71d62c9",
     "esbuild": "^0.19.12",
     "miniflare": "^5.20261217.1",
     "typescript": "7.0.2",

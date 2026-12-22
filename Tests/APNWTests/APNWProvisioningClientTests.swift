@@ -35,6 +35,8 @@ private actor MemoryStore: AppAttestKeyStore {
 private actor Backend {
     var requests: [URLRequest] = []
     var registered: Set<String> = []
+    var denyBuild = false
+    func setBuildDenied(_ denied: Bool) { denyBuild = denied }
     var challengeIDs: [String: String] = [:]
     var count = 0, gatewayEnrollments = 0, active = 0, maxActive = 0
     var loseEnrollmentResponse = false, failProvision = false, enrollmentUnavailable = false
@@ -73,10 +75,16 @@ private actor Backend {
             challengeIDs[id] = body["purpose"]
             let challenge = Data("apnw-challenge-\(count)".utf8).base64EncodedString()
                 .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-            data = try JSONSerialization.data(withJSONObject: ["challengeID": id, "challenge": challenge, "registered": registered.contains(keyId)])
+            data = try JSONSerialization.data(withJSONObject: [
+                "challengeID": id, "challenge": challenge, "registered": registered.contains(keyId),
+                "buildPolicyId": denyBuild ? "strict" : "default",
+            ])
         } else if url.path.hasSuffix("/app-attest/keys") {
             XCTAssertEqual(challengeIDs[try XCTUnwrap(body["challengeID"])], "attest_key")
-            if enrollmentUnavailable {
+            if denyBuild {
+                status = 403
+                data = Data(#"{"error":{"code":"build_not_allowed","message":"App build not allowed"}}"#.utf8)
+            } else if enrollmentUnavailable {
                 enrollmentUnavailable = false
                 status = 503
             } else {
@@ -155,6 +163,31 @@ final class APNWProvisioningClientTests: XCTestCase {
         let counts = await device.counts(), concurrency = await backend.maximumConcurrentSends()
         XCTAssertEqual(counts, [1, 1, 2])
         XCTAssertEqual(concurrency, 1)
+    }
+
+    func testNestedBuildDenialSurvivesRelaunchUntilPolicyChanges() async throws {
+        let device = Device(), backend = Backend(), store = MemoryStore()
+        await backend.setBuildDenied(true)
+        for _ in 0..<3 {
+            let apnw = try client(identity(device, store: store), backend)
+            do {
+                _ = try await apnw.provision(channelCapability: channel, administratorCapability: administrator)
+                XCTFail("Expected a build policy denial")
+            } catch AppAttestError.server(let status, let code) {
+                XCTAssertEqual(status, 403)
+                XCTAssertEqual(code, "build_not_allowed")
+            }
+        }
+        let counts = await device.counts(), requests = await backend.recorded()
+        XCTAssertEqual(counts, [1, 1, 0])
+        XCTAssertEqual(requests.filter { $0.url?.path.hasSuffix("/app-attest/keys") == true }.count, 1)
+        XCTAssertFalse(requests.contains { $0.url?.path.hasSuffix("/channel") == true })
+
+        await backend.setBuildDenied(false)
+        let updated = try client(identity(device, store: store), backend)
+        _ = try await updated.provision(channelCapability: channel, administratorCapability: administrator)
+        let recovered = await device.counts()
+        XCTAssertEqual(recovered, [2, 2, 1])
     }
 
     func testLostEnrollmentResponseRetainsItsHardwareKey() async throws {
