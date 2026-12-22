@@ -23,7 +23,7 @@ await build({
   }],
   stdin: { resolveDir: process.cwd(), contents: `
     import handler, { ProvisioningObject } from "./src/index.ts";
-    export { ChannelObject } from "./src/index.ts";
+    export { ChannelObject, NotificationSender } from "./src/index.ts";
     export default handler;
     export class TestProvisioningObject extends ProvisioningObject {
       policy(key) { return this.ctx.storage.sql.exec("SELECT fraud_status,assertion_counter FROM app_attest_keys WHERE key_id = ?",key).toArray()[0]; }
@@ -61,6 +61,7 @@ const post = (worker, op, body) => worker.fetch(`https://app-attest/v1/${op}`, {
 async function withWorkers(run, { risk = 0, binding = "app-attest", historical = false, expiredReceipt = false, receiptStatus = 200 } = {}) {
   const f = await fixture(risk, { historical, expiredReceipt });
   f.receiptRequests = [];
+  f.pushRequests = [];
   const provider = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "pem", type: "pkcs8" });
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{
     name: "apnw", scriptPath: ".wrangler/integration/apnw.js", modules: true, compatibilityDate: "2026-07-26",
@@ -71,6 +72,10 @@ async function withWorkers(run, { risk = 0, binding = "app-attest", historical =
       DEVICECHECK_KEY_ID: "TESTDC1234", DEVICECHECK_KEY_P8: Buffer.from(provider).toString("base64"), APP_ATTEST_ROOT_CERT_PEM: f.root,
       LOG_CORRELATION_KEY: Buffer.alloc(32, 3).toString("base64url"), LOG_SAMPLE_RATE: "0" },
     outboundService: async (request) => {
+      if (new URL(request.url).hostname === "api.sandbox.push.apple.com") {
+        f.pushRequests.push({ url: request.url, body: await request.json() });
+        return new Response(null, { status: 200 });
+      }
       const body = await request.text();
       f.receiptRequests.push(body);
       if (request.method !== "POST" || request.url !== "https://data-development.appattest.apple.com/v1/attestationData" ||
@@ -82,6 +87,10 @@ async function withWorkers(run, { risk = 0, binding = "app-attest", historical =
     compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"], d1Databases: { DB: "attest-integration" },
     bindings: { APP_ATTEST_APPS: JSON.stringify({ [appId]: { appleAppIds: [appleAppId], audiences: ["gateway", "apnw"],
       allowDevelopmentEnvironment: true } }) },
+  }, {
+    name: "notification-sender", modules: true, compatibilityDate: "2026-12-01",
+    serviceBindings: { NOTIFICATIONS: { name: "apnw", entrypoint: "NotificationSender" } },
+    script: "export default { fetch(request, env) { return env.NOTIFICATIONS.send(request); } };",
   }], log: new Log(LogLevel.ERROR) }));
   try {
     const db = await mf.getD1Database("DB", "app-attest");
@@ -123,6 +132,57 @@ async function enrollment(mf, f) {
   return { challengeID, buildPolicyId, challenge: Buffer.from(challenge, "base64url").toString(),
     submit: () => send(mf, "app-attest/keys", body, {}) };
 }
+
+test("private inbox registration binds the token and supports only the trusted sender entrypoint", async () => {
+  await withWorkers(async (mf, f) => {
+    const installation = Buffer.alloc(32, 3).toString("base64url");
+    const installationID = Buffer.alloc(32, 4).toString("base64url");
+    const headers = { ...capabilityHeaders, "X-Installation-Authorization": `Bearer ${installation}` };
+    let counter = 0;
+    async function register(deviceToken, { mutateToken = false } = {}) {
+      const response = await send(mf, "app-attest/challenge", {
+        keyID: f.keyId, purpose: "provision_inbox", installationID, deviceToken,
+      }, headers);
+      assert.equal(response.status, 201, await response.clone().text());
+      const challenge = await response.json();
+      const binding = sha256(["apnw-inbox-binding-v1", "PUT", "provision_inbox", "development", appId,
+        ...[cap, admin, installation].map(value => sha256(Buffer.from(value, "base64url")).toString("hex")),
+        installationID, deviceToken].join("\n"));
+      return send(mf, "inbox", {
+        keyID: f.keyId, challengeID: challenge.challengeID, installationID,
+        deviceToken: mutateToken ? "ffffffff" : deviceToken,
+        assertion: assertion(f, ++counter, Buffer.concat([Buffer.from(challenge.challenge, "base64url"), binding])),
+      }, headers, "PUT");
+    }
+    const registered = await register("aabbccdd");
+    assert.equal(registered.status, 201, await registered.clone().text());
+    const { recipientID } = await registered.json();
+    assert.match(recipientID, /^[0-9a-f]{64}$/);
+    const caller = await mf.getWorker("notification-sender");
+    const notify = () => caller.fetch("https://sender.internal/send", {
+      method: "POST", headers: { "content-type": "application/json", "x-notification-actor": "operator-123",
+        "idempotency-key": crypto.randomUUID(), "event-created-at": new Date().toISOString() },
+      body: JSON.stringify({ appID: appId, environment: "development", recipientID, event: "support.update", data: { record: "opaque" } }),
+    });
+    assert.equal((await notify()).status, 200);
+    assert.deepEqual(f.pushRequests.map(request => new URL(request.url).pathname), ["/3/device/aabbccdd"]);
+    assert.equal((await send(mf, "device", { installationID, deviceToken: "11223344" }, headers, "PUT")).status, 404);
+    assert.equal((await send(mf, "events", { event: "support.update", data: {} }, {
+      ...capabilityHeaders, "idempotency-key": crypto.randomUUID(), "event-created-at": new Date().toISOString(),
+    })).status, 404);
+    assert.equal((await mf.dispatchFetch("https://apnw.test/send", { method: "POST" })).status, 404);
+    assert.equal((await register("11223344", { mutateToken: true })).status, 404);
+    assert.equal(f.pushRequests.length, 1);
+    const rotated = await register("11223344");
+    assert.equal(rotated.status, 200, await rotated.clone().text());
+    assert.equal((await rotated.json()).recipientID, recipientID);
+    assert.equal((await notify()).status, 200);
+    assert.equal(new URL(f.pushRequests[1].url).pathname, "/3/device/11223344");
+    assert.equal((await send(mf, "device", { installationID }, headers, "DELETE")).status, 200);
+    assert.equal((await notify()).status, 404);
+    assert.equal(f.pushRequests.length, 2);
+  });
+});
 
 test("APNW preserves verified build denials and consumes the local enrollment challenge", async () => {
   const binding = async (request) => {

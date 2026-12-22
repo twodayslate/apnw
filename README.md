@@ -23,6 +23,8 @@ This implementation includes:
 - APNs token-version snapshots, timestamp-safe `410` cleanup, repeated
   `BadDeviceToken` quarantine, and APNs cleanup/delivery circuit breakers.
 - Separate development and production APNs/App Attest environments.
+- Private per-installation notification inboxes with an App Attest registration
+  gate and a trusted operator service binding.
 - Privacy-reviewed logs, aggregate Analytics Engine metrics, and production
   invocation logging disabled.
 
@@ -81,6 +83,8 @@ fixed outbound request to Apple.
 
 ## Repository guide
 
+- [docs/private-inboxes.md](docs/private-inboxes.md) — targeted notifications,
+  private sender contract, ownership, audit retention, and rollout.
 - [Plan.md](Plan.md) — accepted architecture and security requirements.
 - [docs/api.md](docs/api.md) — exact API and canonical App Attest binding.
 - [docs/ios-integration.md](docs/ios-integration.md) — main-app, Keychain,

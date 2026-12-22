@@ -1,5 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
-import { sendNotification, type ApnsReason, type ApnsResult } from "../apns/client";
+import {
+  sendNotification,
+  type ApnsReason,
+  type ApnsResult,
+} from "../apns/client";
 import { buildPayload } from "../apns/payload";
 import type { AppConfig } from "../apps";
 import { constantTimeEqual } from "../auth";
@@ -55,6 +59,20 @@ export interface PublishInput {
   excludeInstallationCapabilityDigest?: string;
   fingerprint: string;
   idempotencyKey: string;
+}
+
+export interface InboxRegistration {
+  appID: string;
+  adminDigest: string;
+  installationID: string;
+  installationDigest: string;
+  deviceToken: string;
+}
+
+interface InboxRow extends Record<string, SqlStorageValue> {
+  app_id: string;
+  installation_id: string;
+  installation_capability_digest: string;
 }
 
 export interface PublishSuccess {
@@ -132,6 +150,7 @@ export class ChannelObject extends DurableObject<Env> {
 
   provision(adminCapabilityDigest: string): ProvisionResult {
     this.initializeSchema();
+    if (this.inbox()) return { ok: false, code: "not_found" };
     const state = this.state();
     if (state.closed_at !== null) return { ok: false, code: "not_found" };
     if (state.provisioned_at !== null) {
@@ -152,6 +171,20 @@ export class ChannelObject extends DurableObject<Env> {
   }
 
   registerDevice(
+    installationID: string,
+    deviceToken: string,
+    installationCapabilityDigest: string,
+  ): RegistrationResult {
+    if (!this.isUsable() || this.inbox())
+      return { ok: false, code: "not_found" };
+    return this.registerDeviceLocked(
+      installationID,
+      deviceToken,
+      installationCapabilityDigest,
+    );
+  }
+
+  private registerDeviceLocked(
     installationID: string,
     deviceToken: string,
     installationCapabilityDigest: string,
@@ -187,17 +220,18 @@ export class ChannelObject extends DurableObject<Env> {
       return { ok: false, code: "not_found" };
     }
     const tokenOwner = sql
-      .exec<{ installation_id: string }>(
-        "SELECT installation_id FROM devices WHERE device_token = ?",
-        deviceToken,
-      )
+      .exec<{
+        installation_id: string;
+      }>("SELECT installation_id FROM devices WHERE device_token = ?", deviceToken)
       .toArray()[0];
     if (tokenOwner && tokenOwner.installation_id !== installationID) {
       return { ok: false, code: "credential_conflict" };
     }
 
     const now = Date.now();
-    const tokenReplaced = Boolean(existing && existing.device_token !== deviceToken);
+    const tokenReplaced = Boolean(
+      existing && existing.device_token !== deviceToken,
+    );
     const tokenVersion = existing
       ? existing.token_version + (tokenReplaced ? 1 : 0)
       : 1;
@@ -277,15 +311,98 @@ export class ChannelObject extends DurableObject<Env> {
   }
 
   publish(input: PublishInput): Promise<PublishResult> {
-    return this.withExclusive(() => this.publishLocked(input));
+    return this.withExclusive(() => {
+      if (!this.isUsable() || this.inbox())
+        return { ok: false, code: "not_found" };
+      return this.publishLocked(input);
+    });
+  }
+
+  // Called only after the HTTP layer verifies the complete App Attest transaction.
+  // The installation credential remains reserved even after unregistering a token.
+  provisionInbox(
+    input: InboxRegistration,
+  ): ProvisionResult | Extract<RegistrationResult, { ok: false }> {
+    this.initializeSchema();
+    const state = this.state();
+    const inbox = this.inbox();
+    if (
+      state.closed_at !== null ||
+      (state.provisioned_at !== null && !inbox) ||
+      (inbox &&
+        (inbox.app_id !== input.appID ||
+          inbox.installation_id !== input.installationID ||
+          !constantTimeEqual(
+            inbox.installation_capability_digest,
+            input.installationDigest,
+          ) ||
+          !constantTimeEqual(
+            state.admin_capability_digest ?? "",
+            input.adminDigest,
+          )))
+    ) {
+      return { ok: false, code: "not_found" };
+    }
+    const alreadyProvisioned = Boolean(inbox);
+    // Roll back initialization if registration fails, including a rate-limit failure.
+    let failure: Extract<RegistrationResult, { ok: false }> | undefined;
+    try {
+      return this.ctx.storage.transactionSync(() => {
+        if (!inbox) {
+          this.ctx.storage.sql.exec(
+            "UPDATE channel_state SET provisioned_at = ?, admin_capability_digest = ? WHERE singleton = 1",
+            Date.now(),
+            input.adminDigest,
+          );
+          this.ctx.storage.sql.exec(
+            "INSERT INTO private_inbox VALUES (1, ?, ?, ?)",
+            input.appID,
+            input.installationID,
+            input.installationDigest,
+          );
+        }
+        const registration = this.registerDeviceLocked(
+          input.installationID,
+          input.deviceToken,
+          input.installationDigest,
+        );
+        if (!registration.ok) {
+          failure = registration;
+          throw new Error("Inbox registration rejected");
+        }
+        return { ok: true as const, alreadyProvisioned };
+      });
+    } catch (error) {
+      if (failure) return failure;
+      throw error;
+    }
+  }
+
+  publishInbox(
+    input: PublishInput & { senderSubject: string },
+  ): Promise<PublishResult> {
+    return this.withExclusive(() => {
+      if (!this.isUsable()) return { ok: false, code: "not_found" };
+      const inbox = this.inbox();
+      if (
+        !inbox ||
+        inbox.app_id !== input.appID ||
+        !this.installationAuthorized(
+          inbox.installation_id,
+          inbox.installation_capability_digest,
+        )
+      ) {
+        return { ok: false, code: "not_found" };
+      }
+      return this.publishLocked(input, input.senderSubject);
+    });
   }
 
   async alarm(): Promise<void> {
     if (!this.prepareExistingSchema()) return;
     this.pruneEvents();
     const staleProcessingCutoff = Date.now() - DELIVERY_PROCESSING_LEASE_MS;
-    const staleEnqueuedCutoff =
-      Date.now() - DELIVERY_ENQUEUED_RECOVERY_MS;
+    const staleEnqueuedCutoff = Date.now() - DELIVERY_ENQUEUED_RECOVERY_MS;
     const recoverable = this.ctx.storage.sql
       .exec<{
         app_id: string;
@@ -370,7 +487,9 @@ export class ChannelObject extends DurableObject<Env> {
   }
 
   closeChannel(adminCapabilityDigest: string): Promise<CloseResult> {
-    return this.withExclusive(() => this.closeChannelLocked(adminCapabilityDigest));
+    return this.withExclusive(() =>
+      this.closeChannelLocked(adminCapabilityDigest),
+    );
   }
 
   private closeChannelLocked(adminCapabilityDigest: string): CloseResult {
@@ -396,18 +515,20 @@ export class ChannelObject extends DurableObject<Env> {
     sql.exec("DELETE FROM delivery_batches");
     sql.exec("DELETE FROM events");
     sql.exec("DELETE FROM devices");
-    sql.exec("UPDATE channel_state SET closed_at = ? WHERE singleton = 1", Date.now());
+    sql.exec(
+      "UPDATE channel_state SET closed_at = ? WHERE singleton = 1",
+      Date.now(),
+    );
     this.ctx.waitUntil(this.ctx.storage.deleteAlarm());
     return { ok: true, alreadyClosed: false };
   }
 
-  private publishLocked(input: PublishInput): PublishResult {
+  private publishLocked(
+    input: PublishInput,
+    senderSubject?: string,
+  ): PublishResult {
     if (!this.isUsable()) return { ok: false, code: "not_found" };
-    const limit = this.takeRateLimit(
-      "publish",
-      PUBLISHES_PER_MINUTE,
-      60_000,
-    );
+    const limit = this.takeRateLimit("publish", PUBLISHES_PER_MINUTE, 60_000);
     if (!limit.allowed) return rateFailure(limit.retryAfter);
     if (
       input.excludeInstallationID &&
@@ -447,8 +568,8 @@ export class ChannelObject extends DurableObject<Env> {
     sql.exec(
       `INSERT INTO events(
         idempotency_key, app_id, request_fingerprint, event_name, event_data,
-        client_created_at, created_at, state, delivery_mode
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'accepted', 'direct')`,
+        client_created_at, created_at, sender_subject, state, delivery_mode
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', 'direct')`,
       input.idempotencyKey,
       input.appID,
       input.fingerprint,
@@ -456,6 +577,7 @@ export class ChannelObject extends DurableObject<Env> {
       input.dataJSON ?? "{}",
       input.clientCreatedAt,
       now,
+      senderSubject ?? null,
     );
     const installations = input.excludeInstallationID
       ? sql
@@ -498,7 +620,8 @@ export class ChannelObject extends DurableObject<Env> {
         now,
       );
     }
-    const mode = installations.length <= DIRECT_DELIVERY_MAX ? "direct" : "queued";
+    const mode =
+      installations.length <= DIRECT_DELIVERY_MAX ? "direct" : "queued";
     sql.exec(
       `UPDATE events SET device_count = ?, delivery_mode = ?,
         state = CASE WHEN ? = 0 THEN 'completed' ELSE 'accepted' END,
@@ -590,10 +713,10 @@ export class ChannelObject extends DurableObject<Env> {
       )
       .toArray();
     const event = sql
-      .exec<{ event_data: string; event_name: string }>(
-        "SELECT event_name, event_data FROM events WHERE idempotency_key = ?",
-        eventID,
-      )
+      .exec<{
+        event_data: string;
+        event_name: string;
+      }>("SELECT event_name, event_data FROM events WHERE idempotency_key = ?", eventID)
       .toArray()[0];
     if (!event) return empty();
     const payload = buildPayload(
@@ -723,7 +846,10 @@ export class ChannelObject extends DurableObject<Env> {
   }
 
   private applySafeCleanup(delivery: DeliveryRow, result: ApnsResult): boolean {
-    if (!delivery.device_token || delivery.current_token_version !== delivery.token_version) {
+    if (
+      !delivery.device_token ||
+      delivery.current_token_version !== delivery.token_version
+    ) {
       return false;
     }
     const sql = this.ctx.storage.sql;
@@ -801,7 +927,8 @@ export class ChannelObject extends DurableObject<Env> {
       result.reason === "unregistered" ||
       result.reason === "network_error" ||
       result.reason === "request_timeout";
-    const failureCount = (reset ? 0 : row.failure_count) + (upstreamFailure ? 1 : 0);
+    const failureCount =
+      (reset ? 0 : row.failure_count) + (upstreamFailure ? 1 : 0);
     const cleanupCandidate =
       result.cleanup !== "none" || result.reason === "topic_error";
     const cleanupCandidateCount =
@@ -837,7 +964,7 @@ export class ChannelObject extends DurableObject<Env> {
         failure_count = ?, circuit_open_until = ?,
         cleanup_candidate_count = ?, cleanup_suspended_until = ?
        WHERE singleton = 1`,
-      reset ? now : row?.window_started_at ?? now,
+      reset ? now : (row?.window_started_at ?? now),
       requestCount,
       failureCount,
       circuitOpenUntil,
@@ -854,9 +981,9 @@ export class ChannelObject extends DurableObject<Env> {
 
   private circuitOpen(): boolean {
     const until = this.ctx.storage.sql
-      .exec<{ circuit_open_until: number | null }>(
-        "SELECT circuit_open_until FROM apns_health WHERE singleton = 1",
-      )
+      .exec<{
+        circuit_open_until: number | null;
+      }>("SELECT circuit_open_until FROM apns_health WHERE singleton = 1")
       .one()?.circuit_open_until;
     return until !== null && until !== undefined && until > Date.now();
   }
@@ -885,27 +1012,14 @@ export class ChannelObject extends DurableObject<Env> {
         1,
       ),
       minimumAttempts: Math.floor(
-        boundedNumber(
-          this.env.APNS_CIRCUIT_MIN_ATTEMPTS,
-          10,
-          1,
-          10_000,
-        ),
+        boundedNumber(this.env.APNS_CIRCUIT_MIN_ATTEMPTS, 10, 1, 10_000),
       ),
       openMs:
-        boundedNumber(
-          this.env.APNS_CIRCUIT_OPEN_SECONDS,
-          300,
-          10,
-          3_600,
-        ) * 1_000,
+        boundedNumber(this.env.APNS_CIRCUIT_OPEN_SECONDS, 300, 10, 3_600) *
+        1_000,
       windowMs:
-        boundedNumber(
-          this.env.APNS_CIRCUIT_WINDOW_SECONDS,
-          300,
-          10,
-          3_600,
-        ) * 1_000,
+        boundedNumber(this.env.APNS_CIRCUIT_WINDOW_SECONDS, 300, 10, 3_600) *
+        1_000,
     };
   }
 
@@ -981,8 +1095,7 @@ export class ChannelObject extends DurableObject<Env> {
       )
       .one()?.retention_at;
     const candidates = [deliveryRecoverAt, retentionAt].filter(
-      (value): value is number =>
-        value !== null && value !== undefined,
+      (value): value is number => value !== null && value !== undefined,
     );
     if (candidates.length > 0) {
       await this.ctx.storage.setAlarm(
@@ -1003,6 +1116,14 @@ export class ChannelObject extends DurableObject<Env> {
       )
       .toArray()[0]?.installation_capability_digest;
     return Boolean(stored && constantTimeEqual(stored, capabilityDigest));
+  }
+
+  private inbox(): InboxRow | undefined {
+    return this.ctx.storage.sql
+      .exec<InboxRow>(
+        "SELECT app_id, installation_id, installation_capability_digest FROM private_inbox WHERE singleton = 1",
+      )
+      .toArray()[0];
   }
 
   private state(): StateRow {
@@ -1057,9 +1178,9 @@ export class ChannelObject extends DurableObject<Env> {
 
   private assertCurrentSchemaVersion(): void {
     const version = this.ctx.storage.sql
-      .exec<{ version: number }>(
-        "SELECT version FROM schema_metadata WHERE singleton = 1",
-      )
+      .exec<{
+        version: number;
+      }>("SELECT version FROM schema_metadata WHERE singleton = 1")
       .one()?.version;
     if (version !== CHANNEL_SCHEMA_VERSION) {
       throw new Error("Unsupported channel schema version");
@@ -1074,10 +1195,10 @@ export class ChannelObject extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const now = Date.now();
     const row = sql
-      .exec<{ window_started_at: number; request_count: number }>(
-        "SELECT window_started_at, request_count FROM rate_limits WHERE operation = ?",
-        operation,
-      )
+      .exec<{
+        window_started_at: number;
+        request_count: number;
+      }>("SELECT window_started_at, request_count FROM rate_limits WHERE operation = ?", operation)
       .toArray()[0];
     if (!row || now - row.window_started_at >= windowMs) {
       sql.exec(
@@ -1092,7 +1213,10 @@ export class ChannelObject extends DurableObject<Env> {
     if (row.request_count >= maximum) {
       return {
         allowed: false,
-        retryAfter: Math.max(1, Math.ceil((windowMs - (now - row.window_started_at)) / 1_000)),
+        retryAfter: Math.max(
+          1,
+          Math.ceil((windowMs - (now - row.window_started_at)) / 1_000),
+        ),
       };
     }
     sql.exec(

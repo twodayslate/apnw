@@ -1,5 +1,10 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { apps } from "../src/apps";
+import {
+  CHANNEL_SCHEMA_MIGRATIONS,
+  CHANNEL_SCHEMA_VERSION,
+} from "../src/channel/schema";
 import {
   PROVISIONING_SCHEMA_MIGRATIONS,
   PROVISIONING_SCHEMA_VERSION,
@@ -19,9 +24,9 @@ describe("Durable Object schemas", () => {
       channel,
       (_instance, state) =>
         state.storage.sql
-          .exec<{ version: number }>(
-            "SELECT version FROM schema_metadata WHERE singleton = 1",
-          )
+          .exec<{
+            version: number;
+          }>("SELECT version FROM schema_metadata WHERE singleton = 1")
           .one().version,
     );
 
@@ -32,13 +37,13 @@ describe("Durable Object schemas", () => {
       provisioning,
       (_instance, state) =>
         state.storage.sql
-          .exec<{ version: number }>(
-            "SELECT version FROM schema_metadata WHERE singleton = 1",
-          )
+          .exec<{
+            version: number;
+          }>("SELECT version FROM schema_metadata WHERE singleton = 1")
           .one().version,
     );
 
-    expect(channelVersion).toBe(2);
+    expect(channelVersion).toBe(3);
     expect(provisioningVersion).toBe(2);
   });
 
@@ -55,7 +60,8 @@ describe("Durable Object schemas", () => {
         `INSERT INTO challenges(challenge_id, challenge, purpose, key_id, expires_at)
          VALUES ('original', 'proof-challenge', 'key-attestation', 'key', ?),
                 ('provision', 'channel-challenge', 'channel-provision', 'key', ?)`,
-        expiresAt, expiresAt,
+        expiresAt,
+        expiresAt,
       );
       applySchemaMigrations(
         state.storage,
@@ -67,14 +73,83 @@ describe("Durable Object schemas", () => {
          VALUES ('fresh', 'new-challenge', 'key-attestation', 'key', ?)`,
         expiresAt,
       );
-      expect(sql.exec("SELECT version FROM schema_metadata").one()).toEqual({ version: 2 });
-      expect(sql.exec(
-        "SELECT challenge, expires_at, enrollment_pending FROM challenges ORDER BY challenge_id",
-      ).toArray()).toEqual([
-        { challenge: "new-challenge", expires_at: expiresAt, enrollment_pending: 0 },
-        { challenge: "proof-challenge", expires_at: expiresAt, enrollment_pending: 1 },
-        { challenge: "channel-challenge", expires_at: expiresAt, enrollment_pending: 0 },
+      expect(sql.exec("SELECT version FROM schema_metadata").one()).toEqual({
+        version: 2,
+      });
+      expect(
+        sql
+          .exec(
+            "SELECT challenge, expires_at, enrollment_pending FROM challenges ORDER BY challenge_id",
+          )
+          .toArray(),
+      ).toEqual([
+        {
+          challenge: "new-challenge",
+          expires_at: expiresAt,
+          enrollment_pending: 0,
+        },
+        {
+          challenge: "proof-challenge",
+          expires_at: expiresAt,
+          enrollment_pending: 1,
+        },
+        {
+          challenge: "channel-challenge",
+          expires_at: expiresAt,
+          enrollment_pending: 0,
+        },
       ]);
+    });
+  });
+
+  it("preserves shared devices, event data, and pending delivery while upgrading schema 2", async () => {
+    const channel = env.CHANNELS.get(
+      env.CHANNELS.idFromName(`inbox-migration:${crypto.randomUUID()}`),
+    );
+    await channel.provision("c".repeat(64));
+    await channel.registerDevice("installation", "aabbccdd", "d".repeat(64));
+    const eventID = crypto.randomUUID();
+    await channel.publish({
+      app: apps.chain_of_custody!,
+      appID: "chain_of_custody",
+      event: "support.update",
+      dataJSON: '{"record":"opaque"}',
+      idempotencyKey: eventID,
+      fingerprint: "original",
+      clientCreatedAt: Date.now(),
+    });
+    await runInDurableObject(channel, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("DROP TABLE private_inbox");
+      sql.exec("ALTER TABLE events DROP COLUMN sender_subject");
+      sql.exec("UPDATE schema_metadata SET version = 2 WHERE singleton = 1");
+      applySchemaMigrations(
+        state.storage,
+        CHANNEL_SCHEMA_VERSION,
+        CHANNEL_SCHEMA_MIGRATIONS,
+      );
+      expect(sql.exec("SELECT version FROM schema_metadata").one()).toEqual({
+        version: 3,
+      });
+      expect(
+        sql
+          .exec(
+            "SELECT device_token, installation_capability_digest FROM devices",
+          )
+          .one(),
+      ).toEqual({
+        device_token: "aabbccdd",
+        installation_capability_digest: "d".repeat(64),
+      });
+      expect(
+        sql.exec("SELECT event_data, sender_subject FROM events").one(),
+      ).toEqual({ event_data: '{"record":"opaque"}', sender_subject: null });
+      expect(sql.exec("SELECT status FROM event_deliveries").one()).toEqual({
+        status: "pending",
+      });
+      expect(
+        sql.exec("SELECT COUNT(*) AS count FROM private_inbox").one(),
+      ).toEqual({ count: 0 });
     });
   });
 
@@ -107,10 +182,10 @@ describe("Durable Object schemas", () => {
     await channel.provision("c".repeat(64));
 
     const result = await runInDurableObject(channel, (_instance, state) => {
-      applySchemaMigrations(state.storage, 3, [
+      applySchemaMigrations(state.storage, 4, [
         {
-          fromVersion: 2,
-          toVersion: 3,
+          fromVersion: 3,
+          toVersion: 4,
           statements:
             "CREATE TABLE migration_probe(value TEXT NOT NULL); INSERT INTO migration_probe(value) VALUES ('applied');",
         },
@@ -120,14 +195,14 @@ describe("Durable Object schemas", () => {
           .exec<{ value: string }>("SELECT value FROM migration_probe")
           .one().value,
         version: state.storage.sql
-          .exec<{ version: number }>(
-            "SELECT version FROM schema_metadata WHERE singleton = 1",
-          )
+          .exec<{
+            version: number;
+          }>("SELECT version FROM schema_metadata WHERE singleton = 1")
           .one().version,
       };
     });
 
-    expect(result).toEqual({ probe: "applied", version: 3 });
+    expect(result).toEqual({ probe: "applied", version: 4 });
   });
 
   it("rolls back schema statements when a future migration fails", async () => {
@@ -138,10 +213,10 @@ describe("Durable Object schemas", () => {
 
     const result = await runInDurableObject(channel, (_instance, state) => {
       expect(() =>
-        applySchemaMigrations(state.storage, 3, [
+        applySchemaMigrations(state.storage, 4, [
           {
-            fromVersion: 2,
-            toVersion: 3,
+            fromVersion: 3,
+            toVersion: 4,
             statements:
               "CREATE TABLE migration_probe(value TEXT NOT NULL); INSERT INTO table_that_does_not_exist(value) VALUES ('fail');",
           },
@@ -155,13 +230,13 @@ describe("Durable Object schemas", () => {
           )
           .one().count,
         version: state.storage.sql
-          .exec<{ version: number }>(
-            "SELECT version FROM schema_metadata WHERE singleton = 1",
-          )
+          .exec<{
+            version: number;
+          }>("SELECT version FROM schema_metadata WHERE singleton = 1")
           .one().version,
       };
     });
 
-    expect(result).toEqual({ probeTables: 0, version: 2 });
+    expect(result).toEqual({ probeTables: 0, version: 3 });
   });
 });

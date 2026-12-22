@@ -303,3 +303,9 @@ permanent tombstone. The old channel capability can never be reprovisioned.
 There are no list, history, statistics, route, deep-link, dashboard, or
 token-introspection endpoints. Application data is accepted only as part of an
 authenticated publish and is not exposed through a read API.
+
+## Private notification inboxes
+
+For the App Attest-bound `/inbox` registration endpoint and private
+`NotificationSender` service binding, see [private inboxes](private-inboxes.md).
+These are separate from the collaboration-channel capabilities documented above.
