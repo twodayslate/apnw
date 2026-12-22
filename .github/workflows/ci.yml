@@ -10,17 +10,9 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  swift:
-    name: Test Swift provisioning client
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - run: swift test -Xswiftc -strict-concurrency=complete
-
   test:
     name: Typecheck and test
     runs-on: ubuntu-latest

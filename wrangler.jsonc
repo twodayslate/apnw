@@ -73,6 +73,7 @@
     "production": {
       "name": "apnw-prod",
       "workers_dev": false,
+      "preview_urls": false,
       "services": [{ "binding": "APP_ATTEST", "service": "app-attest" }],
       "routes": [
         {
