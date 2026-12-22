@@ -97,7 +97,7 @@ fixed outbound request to Apple.
   fallback alerts.
 - `src/appattest/` — shared verification adapter, bounded authenticator and
   receipt parsing, challenge/capability binding, and APNW fraud policy cache.
-- [gateway-swift](https://github.com/twodayslate/gateway-swift) — Swift channel-provisioning client and shared App Attest identity. Client implementation and tests live in that repository.
+- [app-services-swift](https://github.com/twodayslate/app-services-swift) — Swift channel-provisioning client and shared App Attest identity. Client implementation and tests live in that repository.
 - `src/channel/` — registration, idempotency, outbox, delivery, cleanup, and
   tombstones.
 

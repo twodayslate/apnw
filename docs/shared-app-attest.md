@@ -100,11 +100,11 @@ not enabled for APNW provisioning.
 
 ## Swift clients
 
-Use the `SwiftGateway` product from [gateway-swift](https://github.com/twodayslate/gateway-swift).
+Use the `AppServices` product from [app-services-swift](https://github.com/twodayslate/app-services-swift).
 It contains `APNWProvisioningClient`, `GatewayClient`, and `AppAttestIdentity`.
 Pass the same persistent identity to both clients to share one enrollment.
-See the [notification integration guide](https://github.com/twodayslate/gateway-swift/blob/main/docs/notifications.md)
-and [identity recovery](https://github.com/twodayslate/gateway-swift/blob/main/docs/app-attest.md).
+See the [notification integration guide](https://github.com/twodayslate/app-services-swift/blob/main/docs/notifications.md)
+and [identity recovery](https://github.com/twodayslate/app-services-swift/blob/main/docs/app-attest.md).
 This repository contains the Worker service and its HTTP protocol.
 
 ## Validation
@@ -114,6 +114,6 @@ attestations, receipts, and a signed assertion using the
 [interoperability fixtures](../test/fixtures/README.md). The two-Worker suite
 uses separate test authorities for credentials and receipts to exercise shared
 counter ordering, exact binary payloads, APNW fraud policy, historical evidence,
-enrollment retries, D1 rollback, and binding outages. SwiftGateway tests exercise
+enrollment retries, D1 rollback, and binding outages. AppServices tests exercise
 the provisioning adapter and shared identity. Live development and TestFlight acceptance still require a
 signed physical-device host app and real Apple credentials.

@@ -53,9 +53,9 @@ GitHub Actions validates the service and both bundles; Cloudflare owns the
 production deploy. Keep Preview builds disabled for this production Worker.
 
 The Apple client lives entirely in
-[SwiftGateway](https://github.com/twodayslate/gateway-swift). This repository
+[AppServices](https://github.com/twodayslate/app-services-swift). This repository
 contains only the service; see the SDK's
-[notification guide](https://github.com/twodayslate/gateway-swift/blob/main/docs/notifications.md)
+[notification guide](https://github.com/twodayslate/app-services-swift/blob/main/docs/notifications.md)
 for installation and client migration.
 
 Use phishing-resistant maintainer MFA, least-privilege Cloudflare roles, and a
