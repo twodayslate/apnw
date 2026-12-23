@@ -65,8 +65,8 @@ export function applyPresentationOptions(
   options: NotificationOptions,
 ): void {
   payload.aps.sound = "default";
-  if (options.interruptionLevel)
-    payload.aps["interruption-level"] = options.interruptionLevel;
+  // Normalize omitted presentation defaults before checking the wire size.
+  payload.aps["interruption-level"] = options.interruptionLevel ?? "active";
   if (options.threadID) payload.aps["thread-id"] = options.threadID;
   if (options.sound === "none" || options.interruptionLevel === "passive")
     delete payload.aps.sound;

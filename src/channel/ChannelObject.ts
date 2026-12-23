@@ -225,8 +225,9 @@ export class ChannelObject extends DurableObject<Env> {
         installation_capability_digest: string;
         token_version: number;
         policy_revision: number;
+        delivery_policy: string;
       }>(
-        `SELECT device_token, installation_capability_digest, token_version, policy_revision
+        `SELECT device_token, installation_capability_digest, token_version, policy_revision, delivery_policy
          FROM devices WHERE installation_id = ?`,
         installationID,
       )
@@ -261,8 +262,26 @@ export class ChannelObject extends DurableObject<Env> {
       .exec<{
         last_token_version: number;
         last_policy_revision: number;
-      }>("SELECT last_token_version, last_policy_revision FROM registration_generations WHERE installation_id = ?", installationID)
+        installation_capability_digest: string;
+        delivery_policy: string | null;
+      }>(
+        "SELECT * FROM registration_generations WHERE installation_id = ?",
+        installationID,
+      )
       .toArray()[0];
+    // Keep the acknowledged policy even when APNs cleanup removed the token.
+    // A reservation from another/unknown owner must never grant delivery rights.
+    const deliveryPolicy =
+      existing?.delivery_policy ??
+      (reservation
+        ? reservation.delivery_policy !== null &&
+          constantTimeEqual(
+            reservation.installation_capability_digest,
+            installationCapabilityDigest,
+          )
+          ? reservation.delivery_policy
+          : JSON.stringify({ ...DEFAULT_POLICY, enabled: false })
+        : "{}");
     const reservedVersion = reservation?.last_token_version ?? 0;
     const policyRevision = existing
       ? existing.policy_revision + (tokenReplaced ? 1 : 0)
@@ -281,13 +300,14 @@ export class ChannelObject extends DurableObject<Env> {
       `INSERT INTO devices(
         installation_id, installation_capability_digest, device_token,
         token_version, token_registered_at, suspect_count, quarantined_at,
-        created_at, updated_at, policy_revision
-      ) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+        created_at, updated_at, policy_revision, delivery_policy
+      ) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?)
       ON CONFLICT(installation_id) DO UPDATE SET
         installation_capability_digest = excluded.installation_capability_digest,
         device_token = excluded.device_token,
         token_version = excluded.token_version,
         policy_revision = excluded.policy_revision,
+        delivery_policy = excluded.delivery_policy,
         token_registered_at = CASE
           WHEN devices.device_token <> excluded.device_token
             THEN excluded.token_registered_at
@@ -308,13 +328,18 @@ export class ChannelObject extends DurableObject<Env> {
       now,
       now,
       policyRevision,
+      deliveryPolicy,
     );
     sql.exec(
-      `INSERT INTO registration_generations VALUES (?, ?, ?)
-      ON CONFLICT(installation_id) DO UPDATE SET last_token_version = excluded.last_token_version, last_policy_revision = excluded.last_policy_revision`,
+      `INSERT INTO registration_generations(installation_id, last_token_version, last_policy_revision, installation_capability_digest, delivery_policy)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(installation_id) DO UPDATE SET last_token_version = excluded.last_token_version, last_policy_revision = excluded.last_policy_revision,
+        installation_capability_digest = excluded.installation_capability_digest, delivery_policy = excluded.delivery_policy`,
       installationID,
       tokenVersion,
       policyRevision,
+      installationCapabilityDigest,
+      deliveryPolicy,
     );
     return {
       ok: true,
@@ -544,11 +569,12 @@ export class ChannelObject extends DurableObject<Env> {
           installationID,
         );
         this.ctx.storage.sql.exec(
-          "UPDATE registration_generations SET last_policy_revision = ? WHERE installation_id = ?",
+          "UPDATE registration_generations SET last_policy_revision = ?, delivery_policy = ? WHERE installation_id = ?",
           current.revision + 1,
+          canonical,
           installationID,
         );
-        // Retire opt-outs in bounded SQL operations instead of materializing an
+        // Retire opt-outs in SQL instead of materializing an
         // installation's entire backlog. Quiet-hour edits also reset due times.
         for (const level of LEVELS)
           for (const discard of [false, true]) {
@@ -1169,7 +1195,7 @@ export class ChannelObject extends DurableObject<Env> {
       );
       return undefined;
     }
-    let expiresAt = row.expires_at;
+    const expirations = new Map([[eventID, row.expires_at]]);
     const references = [{ id: eventID, event: row.event_name }];
     if (options.coalesce?.mode === "digest") {
       const candidates = sql
@@ -1218,23 +1244,49 @@ export class ChannelObject extends DurableObject<Env> {
           id: candidate.idempotency_key,
           event: candidate.event_name,
         });
-        expiresAt = Math.min(expiresAt, candidate.expires_at);
+        expirations.set(candidate.idempotency_key, candidate.expires_at);
       }
     }
     const effective = { ...configured, interruptionLevel: decision.level };
     if (decision.level !== "critical" && typeof effective.sound === "object")
       effective.sound = "default";
-    const payload = buildPayload(
-      app,
-      row.event_name,
-      references.length > 1 ? {} : parseStoredEventData(row.event_data),
-      effective,
-      {
-        notificationID: eventID,
-        ...(references.length > 1
-          ? { summary: { version: 1 as const, events: references } }
-          : {}),
-      },
+    let payload: ReturnType<typeof buildPayload>;
+    for (;;) {
+      try {
+        payload = buildPayload(
+          app,
+          row.event_name,
+          references.length > 1 ? {} : parseStoredEventData(row.event_data),
+          effective,
+          {
+            notificationID: eventID,
+            ...(references.length > 1
+              ? { summary: { version: 1 as const, events: references } }
+              : {}),
+          },
+        );
+        break;
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.code !== "payload_too_large")
+          throw error;
+        // Split a digest to fit the final envelope; excluded members stay pending.
+        if (references.length > 1) {
+          references.pop();
+          continue;
+        }
+        // Older accepted payloads or changed fallback text may no longer fit.
+        // This is deterministic, so retire the row instead of retrying it.
+        sql.exec(
+          "UPDATE event_deliveries SET status = 'permanent', updated_at = ? WHERE idempotency_key = ? AND installation_id = ?",
+          now,
+          eventID,
+          installationID,
+        );
+        return undefined;
+      }
+    }
+    const expiresAt = Math.min(
+      ...references.map((ref) => expirations.get(ref.id)!),
     );
     for (const ref of references)
       sql.exec(

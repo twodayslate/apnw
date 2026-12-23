@@ -1,6 +1,7 @@
 export function removeDeliveryPolicySchema(sql: SqlStorage): void {
   sql.exec(`
     DROP INDEX deliveries_due;
+    DROP INDEX deliveries_installation_status;
     DROP TABLE registration_generations;
     DROP TABLE notification_controls;
     DROP TABLE notification_retirements;

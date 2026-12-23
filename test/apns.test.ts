@@ -42,6 +42,7 @@ describe("APNs provider", () => {
       aps: {
         alert: { title: "Update", body: "Something changed." },
         sound: "default",
+        "interruption-level": "active",
         "mutable-content": 1,
       },
       apnw: {

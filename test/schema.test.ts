@@ -2,6 +2,7 @@ import { removeDeliveryPolicySchema } from "./schema-fixture";
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { apps } from "../src/apps";
+import { DEFAULT_POLICY } from "../src/notification";
 import {
   CHANNEL_SCHEMA_MIGRATIONS,
   CHANNEL_SCHEMA_VERSION,
@@ -155,6 +156,36 @@ describe("Durable Object schemas", () => {
     });
   });
 
+  it("retains active owner policies when upgrading schema 4 and leaves removed policies unknown", async () => {
+    const channel = env.CHANNELS.get(env.CHANNELS.idFromName(`policy-migration:${crypto.randomUUID()}`));
+    await channel.provision("admin");
+    await channel.registerDevice("active", "12345678", "owner");
+    const policy = { ...DEFAULT_POLICY, enabled: false };
+    await channel.updateDeliveryPolicy("active", "owner", 0, policy);
+    const rows = await runInDurableObject(channel, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`
+        DROP INDEX deliveries_installation_status;
+        ALTER TABLE registration_generations DROP COLUMN installation_capability_digest;
+        ALTER TABLE registration_generations DROP COLUMN delivery_policy;
+        INSERT INTO registration_generations VALUES ('removed', 4, 2);
+        UPDATE schema_metadata SET version = 4;
+      `);
+      applySchemaMigrations(state.storage, CHANNEL_SCHEMA_VERSION, CHANNEL_SCHEMA_MIGRATIONS);
+      return sql.exec("SELECT installation_id, installation_capability_digest, delivery_policy, last_policy_revision FROM registration_generations ORDER BY installation_id").toArray();
+    });
+    expect(rows).toEqual([
+      { installation_id: "active", installation_capability_digest: "owner", delivery_policy: JSON.stringify(policy), last_policy_revision: 1 },
+      { installation_id: "removed", installation_capability_digest: "", delivery_policy: null, last_policy_revision: 2 },
+    ]);
+    await channel.unregisterDevice("active", "owner");
+    await channel.registerDevice("active", "12345678", "owner");
+    expect(await channel.deliveryPolicy("active", "owner")).toEqual({ ok: true, revision: 2, policy });
+    await channel.registerDevice("removed", "87654321", "owner");
+    expect(await channel.deliveryPolicy("removed", "owner")).toMatchObject({ revision: 3, policy: { enabled: false } });
+    await channel.closeChannel("admin");
+  });
+
   it("plans only complete sequential migrations", () => {
     const migrations = [
       { fromVersion: 1, toVersion: 2, statements: "SELECT 1;" },
@@ -184,10 +215,10 @@ describe("Durable Object schemas", () => {
     await channel.provision("c".repeat(64));
 
     const result = await runInDurableObject(channel, (_instance, state) => {
-      applySchemaMigrations(state.storage, 5, [
+      applySchemaMigrations(state.storage, CHANNEL_SCHEMA_VERSION + 1, [
         {
-          fromVersion: 4,
-          toVersion: 5,
+          fromVersion: CHANNEL_SCHEMA_VERSION,
+          toVersion: CHANNEL_SCHEMA_VERSION + 1,
           statements:
             "CREATE TABLE migration_probe(value TEXT NOT NULL); INSERT INTO migration_probe(value) VALUES ('applied');",
         },
@@ -204,7 +235,7 @@ describe("Durable Object schemas", () => {
       };
     });
 
-    expect(result).toEqual({ probe: "applied", version: 5 });
+    expect(result).toEqual({ probe: "applied", version: CHANNEL_SCHEMA_VERSION + 1 });
   });
 
   it("rolls back schema statements when a future migration fails", async () => {
@@ -215,10 +246,10 @@ describe("Durable Object schemas", () => {
 
     const result = await runInDurableObject(channel, (_instance, state) => {
       expect(() =>
-        applySchemaMigrations(state.storage, 5, [
+        applySchemaMigrations(state.storage, CHANNEL_SCHEMA_VERSION + 1, [
           {
-            fromVersion: 4,
-            toVersion: 5,
+            fromVersion: CHANNEL_SCHEMA_VERSION,
+            toVersion: CHANNEL_SCHEMA_VERSION + 1,
             statements:
               "CREATE TABLE migration_probe(value TEXT NOT NULL); INSERT INTO table_that_does_not_exist(value) VALUES ('fail');",
           },
@@ -239,6 +270,6 @@ describe("Durable Object schemas", () => {
       };
     });
 
-    expect(result).toEqual({ probeTables: 0, version: 4 });
+    expect(result).toEqual({ probeTables: 0, version: CHANNEL_SCHEMA_VERSION });
   });
 });

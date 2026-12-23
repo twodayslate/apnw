@@ -459,6 +459,36 @@ test("an unavailable binding returns 503 before APNW provisions a channel", asyn
 });
 
 
+test("acknowledged recipient policy survives unregistration and actual object restart", async () => {
+  await withWorkers(async (mf, f) => {
+    const ns = await mf.getDurableObjectNamespace("CHANNELS", "apnw");
+    const id = ns.idFromName("recipient-policy-restart");
+    let stub = ns.get(id);
+    const now = Date.now();
+    await stub.provision("admin");
+    await stub.registerDevice("installation", "12345678", "owner");
+    const policy = { enabled: false, categories: ["checks"], allowedInterruptionLevels: ["passive", "active"], quietHours: { start: "22:00", end: "08:00", timeZone: "America/New_York" }, quietHoursHandling: "defer", urgentExceptions: [] };
+    assert.equal((await stub.updateDeliveryPolicy("installation", "owner", 0, policy)).revision, 1);
+    await stub.unregisterDevice("installation", "owner");
+    await assert.rejects(() => stub.restart(), /test restart/);
+    stub = ns.get(id);
+    await stub.registerDevice("installation", "87654321", "owner");
+    const restored = await stub.deliveryPolicy("installation", "owner");
+    assert.equal(restored.ok, true);
+    assert.equal(restored.revision, 2);
+    assert.equal(restored.policy.enabled, false);
+    assert.equal(restored.policy.categories[0], "checks");
+    assert.equal(restored.policy.quietHours.timeZone, "America/New_York");
+    const app = { bundleID: appleAppId, notificationFallback: { title: "Update", body: "You have a new update." } };
+    const eventID = crypto.randomUUID();
+    await stub.publish({ app, appID: appId, clientCreatedAt: now, event: "check.request", fingerprint: eventID, idempotencyKey: eventID });
+    assert.equal((await stub.deliverBatch(eventID, 0, app)).retryable, false);
+    assert.equal(f.pushRequests.length, 0);
+    assert.deepEqual((await stub.deliveryState()).map(row => row.status), ["permanent"]);
+    await stub.closeChannel("admin");
+  });
+});
+
 test("notification due times, cancellation, and replacement survive actual object restart", async () => {
   await withWorkers(async (mf, f) => {
     const ns = await mf.getDurableObjectNamespace("CHANNELS", "apnw");

@@ -12,9 +12,10 @@ import {
   type DeliveryPolicy,
   type NotificationOptions,
 } from "../src/notification";
-import type { ApnsPayload } from "../src/apns/payload";
+import { buildPayload, type ApnsPayload } from "../src/apns/payload";
 import worker from "../src/index";
 import { clearProviderTokenCache } from "../src/apns/jwt";
+import type { ChannelObject } from "../src/channel/ChannelObject";
 
 const appID = "chain_of_custody";
 const app = apps[appID];
@@ -25,6 +26,9 @@ const overnight = {
   end: "08:00",
   timeZone: "America/New_York",
 };
+// Keep platform alarms ahead of real time while the fixture controls civil time.
+const fixtureStart = Date.UTC(new Date().getUTCFullYear() + 1, 11, 23, 4);
+const fixtureExpiry = new Date(fixtureStart + 86400000).toISOString();
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -35,7 +39,7 @@ afterEach(async () => {
 });
 
 async function fixture(count = 1, inbox = false) {
-  let clock = Date.parse("2026-12-23T04:00:00Z");
+  let clock = fixtureStart;
   vi.spyOn(Date, "now").mockImplementation(() => clock);
   const capability = secret(),
     installationCapability = secret();
@@ -146,13 +150,13 @@ describe("durable notification lifecycle", () => {
   it("cancels a held request before morning without reviving it on retry", async () => {
     const f = await fixture();
     await f.setPolicy({ quietHours: overnight });
-    const id = await f.publish({ expiresAt: "2026-12-24T04:00:00Z" });
+    const id = await f.publish({ expiresAt: fixtureExpiry });
     expect(await f.stub.deliverBatch(id, 0, app)).toMatchObject({
       held: true,
       retryable: false,
     });
     expect(await f.cancel({ ids: [id] })).toEqual({ ok: true });
-    await f.publish({ expiresAt: "2026-12-24T04:00:00Z" }, id);
+    await f.publish({ expiresAt: fixtureExpiry }, id);
     f.advance(10 * 3600000);
     await f.stub.deliverBatch(id, 0, app);
     expect(f.fetcher).not.toHaveBeenCalled();
@@ -249,7 +253,7 @@ describe("durable notification lifecycle", () => {
     const f = await fixture();
     await f.setPolicy({ quietHours: overnight });
     const id = await f.publish({
-      expiresAt: "2026-12-24T04:00:00Z",
+      expiresAt: fixtureExpiry,
       transportPriority: 5,
     });
     expect(await f.stub.deliverBatch(id, 0, app)).toMatchObject({ held: true });
@@ -258,7 +262,7 @@ describe("durable notification lifecycle", () => {
     await f.stub.deliverBatch(id, 0, app);
     expect(f.fetcher).toHaveBeenCalledOnce();
     expect(f.headers[0]?.get("apns-expiration")).toBe(
-      String(Date.parse("2026-12-24T04:00:00Z") / 1000),
+      String(Date.parse(fixtureExpiry) / 1000),
     );
     expect(f.headers[0]?.get("apns-priority")).toBe("5");
   });
@@ -363,10 +367,122 @@ describe("durable notification lifecycle", () => {
       }),
     ).toMatchObject({ ok: false, code: "credential_conflict" });
   });
+  it.each([
+    { inbox: false, cleanup: false },
+    { inbox: false, cleanup: true },
+    { inbox: true, cleanup: false },
+    { inbox: true, cleanup: true },
+  ])("restores owner policy atomically after removal: %j", async ({ inbox, cleanup }) => {
+    const f = await fixture(1, inbox);
+    const policy = {
+      ...DEFAULT_POLICY,
+      categories: ["checks"],
+      quietHours: { start: "04:01", end: "05:00", timeZone: "UTC" },
+    };
+    await f.setPolicy(policy);
+    if (cleanup) {
+      f.fetcher.mockImplementationOnce(async () => Response.json(
+        { reason: "Unregistered", timestamp: f.now() + 1000 },
+        { status: 410 },
+      ));
+      const id = await f.publish({ category: "checks" });
+      expect(await f.stub.deliverBatch(id, 0, app)).toMatchObject({ invalidRemoved: 1 });
+    } else {
+      await f.stub.unregisterDevice(f.installations[0]!, f.digest);
+    }
+    expect(await f.stub.deliveryPolicy(f.installations[0]!, f.digest)).toMatchObject({ ok: false });
+    if (inbox)
+      await f.stub.provisionInbox({ appID, adminDigest: "a".repeat(64), installationID: f.installations[0]!, installationDigest: f.digest, deviceToken: "12345678" });
+    else
+      await f.stub.registerDevice(f.installations[0]!, "00000001", f.digest);
+    expect(await f.stub.deliveryPolicy(f.installations[0]!, f.digest)).toEqual({ ok: true, revision: 2, policy });
+    f.fetcher.mockClear();
+    // Publish immediately after registration, before any policy write.
+    const excluded = await f.publish({ category: "comments" });
+    await f.stub.deliverBatch(excluded, 0, app);
+    f.advance(120000);
+    const quiet = await f.publish({ category: "checks" });
+    expect(await f.stub.deliverBatch(quiet, 0, app)).toMatchObject({ held: true });
+    expect(f.fetcher).not.toHaveBeenCalled();
+    expect(await f.stub.updateDeliveryPolicy(f.installations[0]!, f.digest, 1, DEFAULT_POLICY)).toMatchObject({ ok: false, code: "credential_conflict" });
+  });
+  it("preserves a disabled policy across unregistration", async () => {
+    const f = await fixture();
+    await f.setPolicy({ enabled: false });
+    await f.stub.unregisterDevice(f.installations[0]!, f.digest);
+    await f.stub.registerDevice(f.installations[0]!, "00000001", f.digest);
+    const id = await f.publish();
+    await f.stub.deliverBatch(id, 0, app);
+    expect(f.fetcher).not.toHaveBeenCalled();
+    expect(await f.stub.deliveryPolicy(f.installations[0]!, f.digest)).toMatchObject({ policy: { enabled: false } });
+  });
+  it("rolls back the live policy if retaining its acknowledgment fails", async () => {
+    const f = await fixture();
+    await f.setPolicy({ enabled: false });
+    await runInDurableObject(f.stub, async (instance, state) => {
+      state.storage.sql.exec("CREATE TRIGGER reject_policy BEFORE UPDATE OF delivery_policy ON registration_generations BEGIN SELECT RAISE(ABORT, 'injected policy failure'); END");
+      const channel = instance as unknown as ChannelObject;
+      await expect(channel.updateDeliveryPolicy(f.installations[0]!, f.digest, 1, DEFAULT_POLICY)).rejects.toThrow("injected policy failure");
+      state.storage.sql.exec("DROP TRIGGER reject_policy");
+    });
+    expect(await f.stub.deliveryPolicy(f.installations[0]!, f.digest)).toMatchObject({ revision: 1, policy: { enabled: false } });
+    await f.stub.unregisterDevice(f.installations[0]!, f.digest);
+    await f.stub.registerDevice(f.installations[0]!, "00000001", f.digest);
+    expect(await f.stub.deliveryPolicy(f.installations[0]!, f.digest)).toMatchObject({ revision: 2, policy: { enabled: false } });
+  });
+  it.each(["different owner", "unknown legacy owner"])("holds a returning registration with %s until policy acknowledgment", async (scenario) => {
+    const f = await fixture();
+    await f.setPolicy({ categories: ["private"], quietHours: overnight });
+    await f.stub.unregisterDevice(f.installations[0]!, f.digest);
+    if (scenario === "unknown legacy owner")
+      await runInDurableObject(f.stub, (_instance, state) => {
+        state.storage.sql.exec("UPDATE registration_generations SET installation_capability_digest = '', delivery_policy = NULL");
+      });
+    const owner = scenario === "different owner" ? "new-owner" : f.digest;
+    await f.stub.registerDevice(f.installations[0]!, "00000001", owner);
+    const current = await f.stub.deliveryPolicy(f.installations[0]!, owner);
+    expect(current).toEqual({ ok: true, revision: 2, policy: { ...DEFAULT_POLICY, enabled: false } });
+    const held = await f.publish();
+    await f.stub.deliverBatch(held, 0, app);
+    expect(f.fetcher).not.toHaveBeenCalled();
+    expect(await f.stub.updateDeliveryPolicy(f.installations[0]!, owner, 2, DEFAULT_POLICY)).toEqual({ ok: true, revision: 3 });
+    const allowed = await f.publish();
+    await f.stub.deliverBatch(allowed, 0, app);
+    expect(f.fetcher).toHaveBeenCalledOnce();
+  });
+  it("retires accepted work that cannot render instead of retrying the batch", async () => {
+    const f = await fixture();
+    const id = await f.publish();
+    const changedApp = { ...app, notificationFallback: { title: "Update", body: "x".repeat(4096) } };
+    expect(await f.stub.deliverBatch(id, 0, changedApp)).toMatchObject({ retryable: false, held: false });
+    const persisted = await runInDurableObject(f.stub, (_instance, state) => ({
+      event: state.storage.sql.exec("SELECT state FROM events").one(),
+      batch: state.storage.sql.exec("SELECT state FROM delivery_batches").one(),
+      delivery: state.storage.sql.exec("SELECT status, attempt_count FROM event_deliveries").one(),
+    }));
+    expect(persisted).toEqual({ event: { state: "completed" }, batch: { state: "completed" }, delivery: { status: "permanent", attempt_count: 0 } });
+    await f.stub.deliverBatch(id, 0, app);
+    expect(f.fetcher).not.toHaveBeenCalled();
+  });
+  it("splits digest envelopes to fit without losing excluded members", async () => {
+    const f = await fixture();
+    const config = { ...app, notificationFallback: { title: "Update", body: "x".repeat(3000) } };
+    const ids: string[] = [];
+    for (let i = 0; i < 18; i++)
+      ids.push(await f.publish({ coalesce: { key: "digest", mode: "digest", windowSeconds: 60 } }, crypto.randomUUID(), "operator-1", config));
+    f.advance(61000);
+    for (const id of ids) await f.stub.deliverBatch(id, 0, config);
+    expect(f.payloads[0]?.apnw.summary?.events.length).toBeLessThan(16);
+    const delivered = f.payloads.flatMap((payload) => {
+      expect(new TextEncoder().encode(JSON.stringify(payload)).byteLength).toBeLessThanOrEqual(4096);
+      return payload.apnw.summary?.events.map((ref) => ref.id) ?? [payload.apnw.notificationID!];
+    });
+    expect(delivered.sort()).toEqual(ids.sort());
+  });
   it("persists held due times and integrates their wakeup with recovery and retention", async () => {
     const f = await fixture();
     await f.setPolicy({ quietHours: overnight });
-    const id = await f.publish({ expiresAt: "2026-12-24T04:00:00Z" });
+    const id = await f.publish({ expiresAt: fixtureExpiry });
     await f.stub.deliverBatch(id, 0, app);
     const scheduled = await runInDurableObject(
       f.stub,
@@ -379,7 +495,7 @@ describe("durable notification lifecycle", () => {
           .one(),
       }),
     );
-    expect(scheduled.row.next_due_at).toBe(Date.parse("2026-12-23T13:00:00Z"));
+    expect(scheduled.row.next_due_at).toBe(fixtureStart + 9 * 3600000);
     expect(scheduled.alarm).toBeLessThanOrEqual(scheduled.row.next_due_at);
     f.advance(10 * 3600000);
     await runInDurableObject(f.stub, (instance) => instance.alarm?.());
@@ -527,6 +643,45 @@ describe("durable notification lifecycle", () => {
 });
 
 describe("notification HTTP contract", () => {
+  it.each([
+    { count: 1, inbox: false },
+    { count: 21, inbox: false },
+    { count: 1, inbox: true },
+  ])("validates the final default envelope before accepting publication: %j", async ({ count, inbox }) => {
+    const f = await fixture(count, inbox);
+    const id = crypto.randomUUID();
+    const overhead = new TextEncoder().encode(JSON.stringify(buildPayload(app, "check.request", { value: "" }, {}, { notificationID: id }))).byteLength;
+    const value = "x".repeat(4096 - overhead);
+    const publish = (padding: string) => {
+      const request = new Request(`https://test/v1/apps/${appID}/events`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${f.capability}`,
+          "content-type": "application/json",
+          "idempotency-key": id,
+          "event-created-at": new Date(f.now()).toISOString(),
+          "x-notification-actor": "operator-1",
+        },
+        body: JSON.stringify({
+          event: "check.request",
+          data: { value: padding },
+          ...(inbox ? { appID, environment: "development", recipientID: f.stub.id.toString() } : {}),
+        }),
+      });
+      return inbox
+        ? (exports as unknown as { NotificationSender: { send(r: Request): Promise<Response> } }).NotificationSender.send(request)
+        : worker.fetch(request, env);
+    };
+    expect((await publish(value + "x")).status).toBe(413);
+    expect(await runInDurableObject(f.stub, (_instance, state) => state.storage.sql.exec("SELECT COUNT(*) AS count FROM events").one())).toEqual({ count: 0 });
+    expect((await publish(value)).status).toBe(count === 1 ? 200 : 202);
+    await f.stub.deliverBatch(id, 0, app);
+    expect(f.payloads).toHaveLength(count);
+    for (const payload of f.payloads) {
+      expect(payload.aps["interruption-level"]).toBe("active");
+      expect(new TextEncoder().encode(JSON.stringify(payload)).byteLength).toBe(4096);
+    }
+  });
   it("binds options into idempotency and authenticates policy and consumption", async () => {
     const f = await fixture();
     const call = (

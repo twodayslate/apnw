@@ -47,7 +47,10 @@ Opaque category/thread/replacement/coalescing keys are 1–64 ASCII characters
 from `A-Z a-z 0-9 . _ : @ -`. Supersession IDs are lowercase UUIDv4 values.
 Unknown fields, invalid revisions, dates, sounds, and oversized bodies/payloads
 are rejected. The complete device payload, including identity/options and
-summary references, remains limited to 4,096 bytes.
+summary references, remains limited to 4,096 bytes. Validation includes the
+default active interruption level before acceptance. Digests split into smaller
+groups when needed to fit. Previously accepted work that cannot fit after a
+fallback configuration change is retired rather than retried indefinitely.
 
 Time Sensitive requires app configuration `notificationCapabilities.timeSensitive`.
 Critical requires `notificationCapabilities.criticalAlerts`, Apple's approved
@@ -111,12 +114,16 @@ no urgent exceptions. An array is an allowlist; unknown and uncategorized events
 are denied unless `categories` is null. An empty array disables all categories.
 New category IDs require no server deployment. `allowedInterruptionLevels: []`
 disables visible alerts. Urgent exceptions may contain only permitted
-`time-sensitive`/`critical` values. Preferences survive active token rotation;
-unregister/re-register starts a new registration with default policy, so clients
-must read the new revision and acknowledge their desired policy again before
-enabling migrated sends. Policy revisions remain monotonic across registration
-generations and advance on token rotation; delayed writes from the old generation
-conflict instead of becoming eligible against revision zero.
+`time-sensitive`/`critical` values. Preferences survive active token rotation,
+unregistration, and APNs token cleanup. Re-registration restores the last
+acknowledged policy atomically only when the installation owner credential
+matches. If the previous owner/policy is unavailable or differs, the returning
+registration starts disabled until its owner acknowledges a desired policy.
+This also applies to registrations removed before schema 5 could retain their
+policy. A genuinely new installation keeps the defaults above. Policy revisions
+remain monotonic across registration generations and advance on token rotation;
+delayed writes from the old generation conflict instead of becoming eligible
+against revision zero.
 
 Quiet hours recur every local day. Start is inclusive, end exclusive; start
 later than end crosses midnight. Equal endpoints silence all day. Repeated
@@ -231,6 +238,12 @@ history. Existing pending events get expiration `created_at + 1 hour`; very old
 pending work expires instead of acquiring a renewed deadline. Existing request
 fingerprints remain valid when options are omitted or empty.
 
+Schema 5 retains the last acknowledged policy and its owner credential digest
+in the existing generation reservation, and indexes recipient status by
+installation so policy edits do not scan other installations' delivery history.
+The migration copies policies from active registrations; removed registrations
+without retained policy return disabled until their owner sets a policy.
+
 The existing single recovery alarm chooses the earliest outbox, processing
 lease, queue recovery, quiet/coalescing due time, completed-event retention, or
 retirement-history deadline. Each recovery turn queues at most 100 batches;
@@ -244,13 +257,14 @@ retrying after 72 hours. Revisions are scoped to this history horizon. Persist
 canonical application revisions and never republish an old revision as new
 work. Registration generation reservations last until channel closure, including
 after APNs cleanup, so deleted tokens cannot reuse a snapshot generation.
-Each unique installation leaves one small reservation row; this remains local
-to its channel/inbox. Token rotation retires pending rows for the old generation.
+Each unique installation leaves one reservation row with its last policy;
+this remains local to its channel/inbox. Token rotation retires pending rows
+for the old generation.
 
 Deploy APNW first, then typed AppServices clients and operator clients. Clients
 should feature-gate options/policy until this version is available, preserve
 existing notification opt-ins, and acknowledge desired policy before switching
-the visible-delivery owner. Roll back only to a schema-4-compatible Worker.
+the visible-delivery owner. Roll back only to a schema-5-compatible Worker.
 Disable new sender options at the caller to pause rollout without downgrading
 the storage schema. There are no new bindings or global device directories.
 

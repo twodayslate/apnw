@@ -2,7 +2,7 @@ import type { SchemaMigration } from "../storage/schema";
 
 // Increment this value for each shipped schema and append the sequential
 // migration to CHANNEL_SCHEMA_MIGRATIONS.
-export const CHANNEL_SCHEMA_VERSION = 4;
+export const CHANNEL_SCHEMA_VERSION = 5;
 
 export const CHANNEL_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
@@ -55,6 +55,20 @@ export const CHANNEL_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       INSERT INTO registration_generations SELECT installation_id, last_token_version, 0 FROM private_inbox WHERE 1
         ON CONFLICT(installation_id) DO UPDATE SET last_token_version = MAX(last_token_version, excluded.last_token_version);
 `,
+  },
+  {
+    fromVersion: 4,
+    toVersion: 5,
+    statements: `
+      ALTER TABLE registration_generations ADD COLUMN installation_capability_digest TEXT NOT NULL DEFAULT '';
+      ALTER TABLE registration_generations ADD COLUMN delivery_policy TEXT;
+      UPDATE registration_generations SET
+        installation_capability_digest = devices.installation_capability_digest,
+        delivery_policy = devices.delivery_policy
+      FROM devices WHERE registration_generations.installation_id = devices.installation_id;
+      CREATE INDEX IF NOT EXISTS deliveries_installation_status
+        ON event_deliveries(installation_id, status, idempotency_key);
+    `,
   },
 ];
 
@@ -145,7 +159,8 @@ export const CHANNEL_SCHEMA = `
 
   CREATE TABLE IF NOT EXISTS registration_generations (
     installation_id TEXT PRIMARY KEY, last_token_version INTEGER NOT NULL,
-    last_policy_revision INTEGER NOT NULL DEFAULT 0
+    last_policy_revision INTEGER NOT NULL DEFAULT 0,
+    installation_capability_digest TEXT NOT NULL DEFAULT '', delivery_policy TEXT
   );
   CREATE TABLE IF NOT EXISTS notification_controls (
     control_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL
@@ -156,6 +171,8 @@ export const CHANNEL_SCHEMA = `
     PRIMARY KEY(scope, kind, target)
   );
   CREATE INDEX IF NOT EXISTS deliveries_due ON event_deliveries(next_due_at);
+  CREATE INDEX IF NOT EXISTS deliveries_installation_status
+    ON event_deliveries(installation_id, status, idempotency_key);
 
   CREATE TABLE IF NOT EXISTS channel_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
