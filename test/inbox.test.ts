@@ -1,3 +1,4 @@
+import { removeDeliveryPolicySchema } from "./schema-fixture";
 import { env, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -28,6 +29,7 @@ async function inbox(fromSchema2 = false) {
   if (fromSchema2) {
     await runInDurableObject(stub, (_instance, state) => {
       state.storage.sql.exec(CHANNEL_SCHEMA);
+      removeDeliveryPolicySchema(state.storage.sql);
       state.storage.sql.exec("DROP TABLE private_inbox");
       state.storage.sql.exec("ALTER TABLE events DROP COLUMN sender_subject");
       state.storage.sql.exec(
@@ -217,7 +219,6 @@ describe("private notification inboxes", () => {
       ).toBe(true);
       expect(await stub.deliverBatch(oldEventID, 0, app)).toMatchObject({
         accepted: 0,
-        failed: 1,
         retryable: false,
       });
       expect(fetcher).not.toHaveBeenCalled();

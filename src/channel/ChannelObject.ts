@@ -4,7 +4,19 @@ import {
   type ApnsReason,
   type ApnsResult,
 } from "../apns/client";
-import { buildPayload } from "../apns/payload";
+import {
+  DEFAULT_POLICY,
+  digestKeys,
+  LEVELS,
+  logicalKeys,
+  policyDecision,
+  requirePolicy,
+  type Cancellation,
+  type DeliveryPolicy,
+  type NotificationOptions,
+} from "../notification";
+import { HttpError } from "../validation";
+import { applyPresentationOptions, buildPayload } from "../apns/payload";
 import type { AppConfig } from "../apps";
 import { constantTimeEqual } from "../auth";
 import { parseStoredEventData } from "../event";
@@ -54,6 +66,7 @@ export interface PublishInput {
   appID: string;
   clientCreatedAt: number;
   dataJSON?: string;
+  options?: NotificationOptions;
   event: string;
   excludeInstallationID?: string;
   excludeInstallationCapabilityDigest?: string;
@@ -105,6 +118,7 @@ export interface DeliveryResult {
   failed: number;
   invalidRemoved: number;
   retryable: boolean;
+  held?: boolean;
 }
 
 interface StateRow extends Record<string, SqlStorageValue> {
@@ -127,6 +141,8 @@ interface DeliveryRow extends Record<string, SqlStorageValue> {
   device_token: string | null;
   token_registered_at: number | null;
   suspect_count: number | null;
+  next_due_at: number;
+  delivery_policy: string | null;
 }
 
 interface CountRow extends Record<string, SqlStorageValue> {
@@ -175,14 +191,18 @@ export class ChannelObject extends DurableObject<Env> {
     installationID: string,
     deviceToken: string,
     installationCapabilityDigest: string,
-  ): RegistrationResult {
-    if (!this.isUsable() || this.inbox())
-      return { ok: false, code: "not_found" };
-    return this.registerDeviceLocked(
-      installationID,
-      deviceToken,
-      installationCapabilityDigest,
-    );
+  ): Promise<RegistrationResult> {
+    return this.withExclusive(() => {
+      if (!this.isUsable() || this.inbox())
+        return { ok: false, code: "not_found" };
+      return this.ctx.storage.transactionSync(() =>
+        this.registerDeviceLocked(
+          installationID,
+          deviceToken,
+          installationCapabilityDigest,
+        ),
+      );
+    });
   }
 
   private registerDeviceLocked(
@@ -205,8 +225,10 @@ export class ChannelObject extends DurableObject<Env> {
         device_token: string;
         installation_capability_digest: string;
         token_version: number;
+        policy_revision: number;
+        delivery_policy: string;
       }>(
-        `SELECT device_token, installation_capability_digest, token_version
+        `SELECT device_token, installation_capability_digest, token_version, policy_revision, delivery_policy
          FROM devices WHERE installation_id = ?`,
         installationID,
       )
@@ -237,19 +259,56 @@ export class ChannelObject extends DurableObject<Env> {
     const tokenReplaced = Boolean(
       existing && existing.device_token !== deviceToken,
     );
+    const reservation = sql
+      .exec<{
+        last_token_version: number;
+        last_policy_revision: number;
+        installation_capability_digest: string;
+        delivery_policy: string | null;
+      }>(
+        "SELECT * FROM registration_generations WHERE installation_id = ?",
+        installationID,
+      )
+      .toArray()[0];
+    // Keep the acknowledged policy even when APNs cleanup removed the token.
+    // A reservation from another/unknown owner must never grant delivery rights.
+    const deliveryPolicy =
+      existing?.delivery_policy ??
+      (reservation
+        ? reservation.delivery_policy !== null &&
+          constantTimeEqual(
+            reservation.installation_capability_digest,
+            installationCapabilityDigest,
+          )
+          ? reservation.delivery_policy
+          : JSON.stringify({ ...DEFAULT_POLICY, enabled: false })
+        : "{}");
+    const reservedVersion = reservation?.last_token_version ?? 0;
+    const policyRevision = existing
+      ? existing.policy_revision + (tokenReplaced ? 1 : 0)
+      : reservation
+        ? reservation.last_policy_revision + 1
+        : 0;
     const tokenVersion = existing
       ? existing.token_version + (tokenReplaced ? 1 : 0)
-      : initialTokenVersion;
+      : Math.max(initialTokenVersion, reservedVersion + 1);
+    if (tokenReplaced)
+      sql.exec(
+        "UPDATE event_deliveries SET status = 'permanent' WHERE installation_id = ? AND status IN ('pending', 'transient')",
+        installationID,
+      );
     sql.exec(
       `INSERT INTO devices(
         installation_id, installation_capability_digest, device_token,
         token_version, token_registered_at, suspect_count, quarantined_at,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?)
+        created_at, updated_at, policy_revision, delivery_policy
+      ) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?)
       ON CONFLICT(installation_id) DO UPDATE SET
         installation_capability_digest = excluded.installation_capability_digest,
         device_token = excluded.device_token,
         token_version = excluded.token_version,
+        policy_revision = excluded.policy_revision,
+        delivery_policy = excluded.delivery_policy,
         token_registered_at = CASE
           WHEN devices.device_token <> excluded.device_token
             THEN excluded.token_registered_at
@@ -269,6 +328,19 @@ export class ChannelObject extends DurableObject<Env> {
       now,
       now,
       now,
+      policyRevision,
+      deliveryPolicy,
+    );
+    sql.exec(
+      `INSERT INTO registration_generations(installation_id, last_token_version, last_policy_revision, installation_capability_digest, delivery_policy)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(installation_id) DO UPDATE SET last_token_version = excluded.last_token_version, last_policy_revision = excluded.last_policy_revision,
+        installation_capability_digest = excluded.installation_capability_digest, delivery_policy = excluded.delivery_policy`,
+      installationID,
+      tokenVersion,
+      policyRevision,
+      installationCapabilityDigest,
+      deliveryPolicy,
     );
     return {
       ok: true,
@@ -279,6 +351,20 @@ export class ChannelObject extends DurableObject<Env> {
   }
 
   unregisterDevice(
+    installationID: string,
+    installationCapabilityDigest: string,
+  ): Promise<UnregistrationResult> {
+    return this.withExclusive(() =>
+      this.ctx.storage.transactionSync(() =>
+        this.unregisterDeviceLocked(
+          installationID,
+          installationCapabilityDigest,
+        ),
+      ),
+    );
+  }
+
+  private unregisterDeviceLocked(
     installationID: string,
     installationCapabilityDigest: string,
   ): UnregistrationResult {
@@ -309,6 +395,10 @@ export class ChannelObject extends DurableObject<Env> {
       return { ok: false, code: "not_found" };
     }
     this.ctx.storage.sql.exec(
+      "UPDATE event_deliveries SET status = 'permanent' WHERE installation_id = ? AND status IN ('pending', 'transient')",
+      installationID,
+    );
+    this.ctx.storage.sql.exec(
       "DELETE FROM devices WHERE installation_id = ?",
       installationID,
     );
@@ -326,6 +416,12 @@ export class ChannelObject extends DurableObject<Env> {
   // Called only after the HTTP layer verifies the complete App Attest transaction.
   // The installation credential remains reserved even after unregistering a token.
   provisionInbox(
+    input: InboxRegistration,
+  ): Promise<ProvisionResult | Extract<RegistrationResult, { ok: false }>> {
+    return this.withExclusive(() => this.provisionInboxLocked(input));
+  }
+
+  private provisionInboxLocked(
     input: InboxRegistration,
   ): ProvisionResult | Extract<RegistrationResult, { ok: false }> {
     this.initializeSchema();
@@ -413,7 +509,280 @@ export class ChannelObject extends DurableObject<Env> {
     });
   }
 
-  async alarm(): Promise<void> {
+  private parsePolicy(json: string | null): DeliveryPolicy {
+    return !json || json === "{}"
+      ? DEFAULT_POLICY
+      : requirePolicy(JSON.parse(json));
+  }
+
+  deliveryPolicy(
+    installationID: string,
+    digest: string,
+  ): { ok: true; revision: number; policy: DeliveryPolicy } | MutationFailure {
+    if (
+      !this.isUsable() ||
+      !this.installationAuthorized(installationID, digest)
+    )
+      return { ok: false, code: "not_found" };
+    const row = this.ctx.storage.sql
+      .exec<{
+        delivery_policy: string;
+        policy_revision: number;
+      }>(
+        "SELECT delivery_policy, policy_revision FROM devices WHERE installation_id = ?",
+        installationID,
+      )
+      .one();
+    return {
+      ok: true,
+      revision: row.policy_revision,
+      policy: this.parsePolicy(row.delivery_policy),
+    };
+  }
+
+  updateDeliveryPolicy(
+    installationID: string,
+    digest: string,
+    expectedRevision: number,
+    policy: DeliveryPolicy,
+  ): Promise<{ ok: true; revision: number } | MutationFailure> {
+    return this.withExclusive(() =>
+      this.ctx.storage.transactionSync(() => {
+        const current = this.deliveryPolicy(installationID, digest);
+        if (!current.ok) return current;
+        const canonical = JSON.stringify(requirePolicy(policy));
+        if (
+          current.revision === expectedRevision + 1 &&
+          JSON.stringify(current.policy) === canonical
+        )
+          return { ok: true, revision: current.revision };
+        if (current.revision !== expectedRevision)
+          return { ok: false, code: "credential_conflict" };
+        const limit = this.takeRateLimit(
+          "policy",
+          REGISTRATION_MUTATIONS_PER_MINUTE,
+          60000,
+        );
+        if (!limit.allowed) return rateFailure(limit.retryAfter);
+        this.ctx.storage.sql.exec(
+          "UPDATE devices SET delivery_policy = ?, policy_revision = policy_revision + 1 WHERE installation_id = ?",
+          canonical,
+          installationID,
+        );
+        this.ctx.storage.sql.exec(
+          "UPDATE registration_generations SET last_policy_revision = ?, delivery_policy = ? WHERE installation_id = ?",
+          current.revision + 1,
+          canonical,
+          installationID,
+        );
+        // Retire opt-outs in SQL instead of materializing an
+        // installation's entire backlog. Quiet-hour edits also reset due times.
+        for (const level of LEVELS)
+          for (const discard of [false, true]) {
+            const decision = policyDecision(
+              { ...policy, categories: null },
+              {
+                interruptionLevel: level,
+                ...(discard ? { quietHoursHandling: "discard" as const } : {}),
+              },
+              Date.now(),
+            );
+            this.ctx.storage.sql.exec(
+              `UPDATE event_deliveries SET status = CASE WHEN ? OR (? IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM json_each(?) WHERE value = json_extract(e.notification_options, '$.category')
+          )) THEN 'permanent' ELSE 'pending' END, next_due_at = 0
+          FROM events e WHERE event_deliveries.idempotency_key = e.idempotency_key
+          AND installation_id = ? AND status IN ('pending', 'transient')
+          AND COALESCE(json_extract(e.notification_options, '$.interruptionLevel'), 'active') = ?
+          AND (COALESCE(json_extract(e.notification_options, '$.quietHoursHandling'), '') = 'discard') = ?`,
+              decision.retire ? 1 : 0,
+              policy.categories === null ? null : 1,
+              JSON.stringify(policy.categories),
+              installationID,
+              level,
+              discard ? 1 : 0,
+            );
+          }
+        // Wake every affected batch after a zone/schedule edit, including edits
+        // that make an earlier held time obsolete. Retired rows stay terminal.
+        this.ctx.storage.sql.exec(
+          `UPDATE delivery_batches SET state = 'pending', next_attempt_at = ? WHERE state <> 'completed' AND idempotency_key IN (SELECT idempotency_key FROM event_deliveries WHERE installation_id = ?)`,
+          Date.now(),
+          installationID,
+        );
+        this.ctx.waitUntil(this.scheduleDeliveryRecoveryAlarm());
+        return { ok: true, revision: current.revision + 1 };
+      }),
+    );
+  }
+
+  cancelNotifications(input: {
+    controlID: string;
+    fingerprint: string;
+    cancellation: Cancellation;
+    installationID?: string;
+    installationDigest?: string;
+    appID: string;
+    senderSubject?: string;
+  }): Promise<{ ok: true } | MutationFailure> {
+    return this.withExclusive(() =>
+      this.ctx.storage.transactionSync(() => {
+        if (!this.isUsable()) return { ok: false, code: "not_found" };
+        const inbox = this.inbox();
+        if (input.installationID) {
+          if (
+            !this.installationAuthorized(
+              input.installationID,
+              input.installationDigest ?? "",
+            ) ||
+            input.cancellation.replacement
+          )
+            return { ok: false, code: "not_found" };
+        } else if (
+          inbox
+            ? inbox.app_id !== input.appID || !input.senderSubject
+            : input.senderSubject !== undefined
+        )
+          return { ok: false, code: "not_found" };
+        this.pruneEvents();
+        const scope = input.installationID
+          ? JSON.stringify([
+              "recipient",
+              input.installationID,
+              this.ctx.storage.sql
+                .exec<{
+                  token_version: number;
+                }>(
+                  "SELECT token_version FROM devices WHERE installation_id = ?",
+                  input.installationID,
+                )
+                .one().token_version,
+            ])
+          : JSON.stringify([input.senderSubject ?? ""]);
+        const controlID = JSON.stringify([scope, input.controlID]);
+        const old = this.ctx.storage.sql
+          .exec<{
+            fingerprint: string;
+          }>(
+            "SELECT fingerprint FROM notification_controls WHERE control_id = ?",
+            controlID,
+          )
+          .toArray()[0];
+        if (old)
+          return old.fingerprint === input.fingerprint
+            ? { ok: true }
+            : { ok: false, code: "idempotency_conflict" };
+        const limit = this.takeRateLimit(
+          "cancel",
+          REGISTRATION_MUTATIONS_PER_MINUTE,
+          60000,
+        );
+        if (!limit.allowed) return rateFailure(limit.retryAfter);
+        for (const id of input.cancellation.ids ?? []) {
+          if (input.installationID) {
+            this.rememberRetirement(scope, "id", id, 0);
+            this.ctx.storage.sql.exec(
+              `UPDATE event_deliveries SET status = 'permanent' WHERE installation_id = ? AND idempotency_key = ? AND status IN ('pending', 'transient')`,
+              input.installationID,
+              id,
+            );
+          } else this.retire(scope, input.senderSubject ?? "", "id", id, 0);
+        }
+        if (input.cancellation.replacement) {
+          const key = input.cancellation.replacement;
+          this.retire(
+            scope,
+            input.senderSubject ?? "",
+            "key",
+            `replace:${key.key}`,
+            key.revision,
+          );
+        }
+        this.ctx.storage.sql.exec(
+          "INSERT INTO notification_controls VALUES (?, ?, ?)",
+          controlID,
+          input.fingerprint,
+          Date.now(),
+        );
+        this.ctx.waitUntil(this.scheduleDeliveryRecoveryAlarm());
+        return { ok: true };
+      }),
+    );
+  }
+
+  private retirementRevision(
+    scope: string,
+    kind: string,
+    target: string,
+  ): number | undefined {
+    return this.ctx.storage.sql
+      .exec<{
+        revision: number;
+      }>(
+        "SELECT revision FROM notification_retirements WHERE scope = ? AND kind = ? AND target = ?",
+        scope,
+        kind,
+        target,
+      )
+      .toArray()[0]?.revision;
+  }
+
+  private rememberRetirement(
+    scope: string,
+    kind: string,
+    target: string,
+    revision: number,
+  ): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO notification_retirements VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(scope, kind, target) DO UPDATE SET revision = MAX(revision, excluded.revision), created_at = excluded.created_at`,
+      scope,
+      kind,
+      target,
+      revision,
+      Date.now(),
+    );
+  }
+
+  private retire(
+    scope: string,
+    subject: string,
+    kind: string,
+    target: string,
+    revision: number,
+  ): void {
+    this.rememberRetirement(scope, kind, target, revision);
+    const sql = this.ctx.storage.sql;
+    if (kind === "id") {
+      sql.exec(
+        `UPDATE event_deliveries SET status = 'permanent' WHERE status IN ('pending', 'transient') AND idempotency_key IN
+        (SELECT idempotency_key FROM events WHERE idempotency_key = ? AND COALESCE(sender_subject, '') = ?)`,
+        target,
+        subject,
+      );
+    } else {
+      const path = target.startsWith("replace:")
+        ? "$.replacement"
+        : "$.coalesce";
+      const key = target.slice(target.indexOf(":") + 1);
+      sql.exec(
+        `UPDATE event_deliveries SET status = 'permanent' WHERE status IN ('pending', 'transient') AND idempotency_key IN
+        (SELECT idempotency_key FROM events WHERE COALESCE(sender_subject, '') = ?
+         AND json_extract(notification_options, ?) = ? AND json_extract(notification_options, ?) <= ?)`,
+        subject,
+        `${path}.key`,
+        key,
+        `${path}.revision`,
+        revision,
+      );
+    }
+  }
+
+  alarm(): Promise<void> {
+    return this.withExclusive(() => this.alarmLocked());
+  }
+
+  private async alarmLocked(): Promise<void> {
     if (!this.prepareExistingSchema()) return;
     this.pruneEvents();
     const staleProcessingCutoff = Date.now() - DELIVERY_PROCESSING_LEASE_MS;
@@ -427,10 +796,11 @@ export class ChannelObject extends DurableObject<Env> {
         `SELECT e.app_id, b.idempotency_key, b.batch_id
          FROM delivery_batches b
          JOIN events e ON e.idempotency_key = b.idempotency_key
-         WHERE b.state = 'pending'
+         WHERE (b.state = 'pending' AND b.next_attempt_at <= ?)
            OR (b.state = 'processing' AND b.updated_at <= ?)
            OR (b.state = 'enqueued' AND b.updated_at <= ?)
-         ORDER BY b.idempotency_key, b.batch_id`,
+         ORDER BY b.next_attempt_at, b.idempotency_key, b.batch_id LIMIT 100`,
+        Date.now(),
         staleProcessingCutoff,
         staleEnqueuedCutoff,
       )
@@ -474,11 +844,14 @@ export class ChannelObject extends DurableObject<Env> {
 
   markEnqueued(eventID: string, batchIDs: number[]): void {
     if (!this.prepareExistingSchema()) return;
+    // Zero is reserved for batches that delivery/policy reconciliation has
+    // not scheduled yet. A late producer acknowledgment must not replace a
+    // persisted schedule, including one that is already due.
     for (const batchID of batchIDs) {
       this.ctx.storage.sql.exec(
         `UPDATE delivery_batches SET state = 'enqueued', updated_at = ?
          WHERE idempotency_key = ? AND batch_id = ?
-           AND state IN ('pending', 'enqueued')`,
+           AND state IN ('pending', 'enqueued') AND next_attempt_at = 0`,
         Date.now(),
         eventID,
         batchID,
@@ -528,8 +901,12 @@ export class ChannelObject extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM event_deliveries");
     sql.exec("DELETE FROM delivery_batches");
+    sql.exec("DELETE FROM notification_digest_keys");
     sql.exec("DELETE FROM events");
     sql.exec("DELETE FROM devices");
+    sql.exec("DELETE FROM notification_controls");
+    sql.exec("DELETE FROM notification_retirements");
+    sql.exec("DELETE FROM registration_generations");
     sql.exec(
       "UPDATE channel_state SET closed_at = ? WHERE singleton = 1",
       Date.now(),
@@ -539,6 +916,15 @@ export class ChannelObject extends DurableObject<Env> {
   }
 
   private publishLocked(
+    input: PublishInput,
+    senderSubject?: string,
+  ): PublishResult {
+    return this.ctx.storage.transactionSync(() =>
+      this.publishTransaction(input, senderSubject),
+    );
+  }
+
+  private publishTransaction(
     input: PublishInput,
     senderSubject?: string,
   ): PublishResult {
@@ -564,7 +950,18 @@ export class ChannelObject extends DurableObject<Env> {
         input.idempotencyKey,
       )
       .toArray()[0];
-    if (existing && existing.request_fingerprint !== input.fingerprint) {
+    if (
+      existing &&
+      (existing.request_fingerprint !== input.fingerprint ||
+        this.ctx.storage.sql
+          .exec<{
+            sender_subject: string | null;
+          }>(
+            "SELECT sender_subject FROM events WHERE idempotency_key = ?",
+            input.idempotencyKey,
+          )
+          .one().sender_subject !== (senderSubject ?? null))
+    ) {
       return { ok: false, code: "idempotency_conflict" };
     }
     if (existing) {
@@ -580,11 +977,41 @@ export class ChannelObject extends DurableObject<Env> {
     }
 
     const now = Date.now();
+    const options = input.options ?? {};
+    if (options.supersedes?.includes(input.idempotencyKey))
+      throw new HttpError(
+        400,
+        "invalid_request",
+        "A notification cannot supersede itself",
+      );
+    const expiresAt = options.expiresAt
+      ? Date.parse(options.expiresAt)
+      : now + 3600000;
+    if (options.expiresAt && expiresAt > input.clientCreatedAt + 72 * 3600000)
+      throw new HttpError(
+        400,
+        "invalid_request",
+        "Expiration exceeds retry horizon",
+      );
+    const scope = JSON.stringify([senderSubject ?? ""]);
+    let retired =
+      this.retirementRevision(scope, "id", input.idempotencyKey) !== undefined;
+    for (const key of logicalKeys(options)) {
+      const head = this.retirementRevision(scope, "key", key.key);
+      if (head !== undefined && head >= key.revision) retired = true;
+    }
+    // A stale publish never executes its supersession side effects.
+    if (!retired) {
+      for (const id of options.supersedes ?? [])
+        this.retire(scope, senderSubject ?? "", "id", id, 0);
+      for (const key of logicalKeys(options))
+        this.retire(scope, senderSubject ?? "", "key", key.key, key.revision);
+    }
     sql.exec(
       `INSERT INTO events(
         idempotency_key, app_id, request_fingerprint, event_name, event_data,
-        client_created_at, created_at, sender_subject, state, delivery_mode
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', 'direct')`,
+        client_created_at, created_at, sender_subject, notification_options, expires_at, state, delivery_mode
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'accepted', 'direct')`,
       input.idempotencyKey,
       input.appID,
       input.fingerprint,
@@ -593,35 +1020,74 @@ export class ChannelObject extends DurableObject<Env> {
       input.clientCreatedAt,
       now,
       senderSubject ?? null,
+      JSON.stringify(options),
+      expiresAt,
     );
+    for (const key of digestKeys(options))
+      sql.exec(
+        "INSERT INTO notification_digest_keys(idempotency_key, digest_key) VALUES (?, ?)",
+        input.idempotencyKey,
+        key,
+      );
     const installations = input.excludeInstallationID
       ? sql
-          .exec<{ installation_id: string; token_version: number }>(
-            `SELECT installation_id, token_version FROM devices
+          .exec<{
+            installation_id: string;
+            token_version: number;
+            delivery_policy: string;
+          }>(
+            `SELECT installation_id, token_version, delivery_policy FROM devices
              WHERE installation_id <> ? AND quarantined_at IS NULL
              ORDER BY installation_id`,
             input.excludeInstallationID,
           )
           .toArray()
       : sql
-          .exec<{ installation_id: string; token_version: number }>(
-            `SELECT installation_id, token_version FROM devices
+          .exec<{
+            installation_id: string;
+            token_version: number;
+            delivery_policy: string;
+          }>(
+            `SELECT installation_id, token_version, delivery_policy FROM devices
              WHERE quarantined_at IS NULL ORDER BY installation_id`,
           )
           .toArray();
     for (let index = 0; index < installations.length; index += 1) {
       const installation = installations[index];
       if (!installation) continue;
+      const policy = this.parsePolicy(installation.delivery_policy);
+      const decision = policyDecision(policy, options, now);
+      const consumed =
+        this.retirementRevision(
+          JSON.stringify([
+            "recipient",
+            installation.installation_id,
+            installation.token_version,
+          ]),
+          "id",
+          input.idempotencyKey,
+        ) !== undefined;
+      const due = Math.min(
+        expiresAt,
+        Math.max(
+          decision.due,
+          now + (options.coalesce?.windowSeconds ?? 0) * 1000,
+        ),
+      );
       sql.exec(
         `INSERT INTO event_deliveries(
           idempotency_key, installation_id, token_version, batch_id,
-          status, updated_at
-        ) VALUES (?, ?, ?, ?, 'pending', ?)`,
+          status, updated_at, next_due_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         input.idempotencyKey,
         installation.installation_id,
         installation.token_version,
         Math.floor(index / DELIVERY_BATCH_SIZE),
+        retired || consumed || decision.retire || expiresAt <= now
+          ? "permanent"
+          : "pending",
         now,
+        due,
       );
     }
     const batchCount = Math.ceil(installations.length / DELIVERY_BATCH_SIZE);
@@ -658,6 +1124,237 @@ export class ChannelObject extends DurableObject<Env> {
       pendingBatchIDs: Array.from({ length: batchCount }, (_, index) => index),
       state: installations.length === 0 ? "completed" : "accepted",
       targetCount: installations.length,
+    };
+  }
+
+  private prepareNotification(
+    eventID: string,
+    installationID: string,
+    app: AppConfig,
+  ):
+    | {
+        delivery: DeliveryRow;
+        payload: ReturnType<typeof buildPayload>;
+        members: { id: string; expiresAt: number }[];
+        expiresAt: number;
+        options: NotificationOptions;
+        collapseKey: string;
+        configuredOptions: NotificationOptions;
+      }
+    | undefined {
+    const sql = this.ctx.storage.sql;
+    const row = sql
+      .exec<
+        DeliveryRow & {
+          notification_options: string;
+          expires_at: number;
+          event_name: string;
+          event_data: string;
+          created_at: number;
+          sender_subject: string | null;
+        }
+      >(
+        `SELECT d.*, v.token_version AS current_token_version, v.device_token, v.token_registered_at, v.suspect_count, v.delivery_policy,
+       e.notification_options, e.expires_at, e.event_name, e.event_data, e.created_at, e.sender_subject
+       FROM event_deliveries d JOIN events e USING(idempotency_key) LEFT JOIN devices v USING(installation_id)
+       WHERE d.idempotency_key = ? AND d.installation_id = ? AND d.status IN ('pending', 'transient')`,
+        eventID,
+        installationID,
+      )
+      .toArray()[0];
+    if (!row) return undefined;
+    const now = Date.now();
+    const options: NotificationOptions = JSON.parse(row.notification_options);
+    const policy = this.parsePolicy(row.delivery_policy);
+    const configured = { ...options };
+    if (
+      (configured.interruptionLevel === "critical" &&
+        !app.notificationCapabilities?.criticalAlerts) ||
+      (configured.interruptionLevel === "time-sensitive" &&
+        !app.notificationCapabilities?.timeSensitive)
+    ) {
+      configured.interruptionLevel = "active";
+      if (typeof configured.sound === "object") configured.sound = "default";
+    }
+    const decision = policyDecision(policy, configured, now);
+    if (
+      !row.device_token ||
+      row.current_token_version !== row.token_version ||
+      row.expires_at <= now ||
+      decision.retire
+    ) {
+      sql.exec(
+        "UPDATE event_deliveries SET status = 'permanent', updated_at = ? WHERE idempotency_key = ? AND installation_id = ?",
+        now,
+        eventID,
+        installationID,
+      );
+      return undefined;
+    }
+    const due = Math.min(
+      row.expires_at,
+      Math.max(
+        decision.due,
+        row.created_at + (options.coalesce?.windowSeconds ?? 0) * 1000,
+      ),
+    );
+    if (due > now) {
+      sql.exec(
+        "UPDATE event_deliveries SET next_due_at = ? WHERE idempotency_key = ? AND installation_id = ?",
+        due,
+        eventID,
+        installationID,
+      );
+      return undefined;
+    }
+    const expirations = new Map([[eventID, row.expires_at]]);
+    const references = [{ id: eventID, event: row.event_name }];
+    let selectedDigestKey: string | undefined;
+    // A notification can join several groups, but one delivery row is claimed
+    // only once. Prefer the leader's first key with eligible compatible peers.
+    for (const key of digestKeys(options)) {
+      const candidates = sql
+        .exec<{
+          idempotency_key: string;
+          event_name: string;
+          notification_options: string;
+          expires_at: number;
+          created_at: number;
+        }>(
+          `SELECT d.idempotency_key, e.event_name, e.notification_options, e.expires_at, e.created_at
+         FROM notification_digest_keys k JOIN events e USING(idempotency_key)
+         JOIN event_deliveries d USING(idempotency_key) JOIN events leader ON leader.idempotency_key = ?
+         WHERE k.digest_key = ? AND d.installation_id = ? AND d.token_version = ?
+         AND d.idempotency_key <> leader.idempotency_key AND d.status IN ('pending', 'transient')
+         AND COALESCE(e.sender_subject, '') = COALESCE(leader.sender_subject, '')
+         AND e.expires_at > ? AND e.created_at + json_extract(e.notification_options, '$.coalesce.windowSeconds') * 1000 <= ?
+         AND json_extract(e.notification_options, '$.category') IS json_extract(leader.notification_options, '$.category')
+         AND json_extract(e.notification_options, '$.threadID') IS json_extract(leader.notification_options, '$.threadID')
+         AND json_extract(e.notification_options, '$.interruptionLevel') IS json_extract(leader.notification_options, '$.interruptionLevel')
+         AND json_extract(e.notification_options, '$.sound') IS json_extract(leader.notification_options, '$.sound')
+         AND json_extract(e.notification_options, '$.quietHoursHandling') IS json_extract(leader.notification_options, '$.quietHoursHandling')
+         AND json_extract(e.notification_options, '$.transportPriority') IS json_extract(leader.notification_options, '$.transportPriority')
+         ORDER BY e.created_at, e.idempotency_key LIMIT 15`,
+          eventID,
+          key,
+          installationID,
+          row.token_version,
+          now,
+          now,
+        )
+        .toArray();
+      const grouping = (o: NotificationOptions) =>
+        JSON.stringify([
+          o.category,
+          o.threadID,
+          o.interruptionLevel,
+          o.sound,
+          o.quietHoursHandling,
+          o.transportPriority,
+        ]);
+      for (const candidate of candidates) {
+        const other: NotificationOptions = JSON.parse(
+          candidate.notification_options,
+        );
+        const d = policyDecision(policy, other, now);
+        if (
+          candidate.expires_at <= now ||
+          d.retire ||
+          d.due > now ||
+          candidate.created_at + (other.coalesce?.windowSeconds ?? 0) * 1000 >
+            now ||
+          grouping(other) !== grouping(options)
+        )
+          continue;
+        references.push({
+          id: candidate.idempotency_key,
+          event: candidate.event_name,
+        });
+        expirations.set(candidate.idempotency_key, candidate.expires_at);
+      }
+      if (references.length > 1) {
+        selectedDigestKey = key;
+        break;
+      }
+    }
+    const effective = { ...configured, interruptionLevel: decision.level };
+    if (decision.level !== "critical" && typeof effective.sound === "object")
+      effective.sound = "default";
+    let payload: ReturnType<typeof buildPayload>;
+    for (;;) {
+      try {
+        payload = buildPayload(
+          app,
+          row.event_name,
+          references.length > 1 ? {} : parseStoredEventData(row.event_data),
+          effective,
+          {
+            notificationID: eventID,
+            ...(references.length > 1
+              ? {
+                  summary: {
+                    version: 1 as const,
+                    key: selectedDigestKey,
+                    events: references,
+                  },
+                }
+              : {}),
+          },
+        );
+        break;
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.code !== "payload_too_large")
+          throw error;
+        // Split a digest to fit the final envelope; excluded members stay pending.
+        if (references.length > 1) {
+          references.pop();
+          continue;
+        }
+        // Older accepted payloads or changed fallback text may no longer fit.
+        // This is deterministic, so retire the row instead of retrying it.
+        sql.exec(
+          "UPDATE event_deliveries SET status = 'permanent', updated_at = ? WHERE idempotency_key = ? AND installation_id = ?",
+          now,
+          eventID,
+          installationID,
+        );
+        return undefined;
+      }
+    }
+    const expiresAt = Math.min(
+      ...references.map((ref) => expirations.get(ref.id)!),
+    );
+    for (const ref of references)
+      sql.exec(
+        `UPDATE event_deliveries SET status = 'attempting', attempt_count = attempt_count + 1, updated_at = ? WHERE idempotency_key = ? AND installation_id = ?`,
+        now,
+        ref.id,
+        installationID,
+      );
+    // A summary must not inherit one member's replacement identity: replacing
+    // that member later would also collapse the other accepted members.
+    const collapseKey = JSON.stringify([
+      this.ctx.id.toString(),
+      row.sender_subject ?? "",
+      references.length > 1
+        ? eventID
+        : options.replacement
+          ? `replace:${options.replacement.key}`
+          : options.coalesce?.mode === "latest"
+            ? `latest:${options.coalesce.key}`
+            : eventID,
+    ]);
+    return {
+      delivery: row,
+      payload,
+      members: references.map((ref) => ({
+        id: ref.id,
+        expiresAt: expirations.get(ref.id)!,
+      })),
+      expiresAt,
+      options,
+      collapseKey,
+      configuredOptions: configured,
     };
   }
 
@@ -718,7 +1415,7 @@ export class ChannelObject extends DurableObject<Env> {
       .exec<DeliveryRow>(
         `SELECT d.installation_id, d.token_version,
           v.token_version AS current_token_version, v.device_token,
-          v.token_registered_at, v.suspect_count
+          v.token_registered_at, v.suspect_count, v.delivery_policy, d.next_due_at
          FROM event_deliveries d
          LEFT JOIN devices v ON v.installation_id = d.installation_id
          WHERE d.idempotency_key = ? AND d.batch_id = ?
@@ -737,11 +1434,6 @@ export class ChannelObject extends DurableObject<Env> {
       )
       .toArray()[0];
     if (!event) return empty();
-    const payload = buildPayload(
-      app,
-      event.event_name,
-      parseStoredEventData(event.event_data),
-    );
 
     let accepted = 0;
     let failed = ambiguousCount;
@@ -756,91 +1448,150 @@ export class ChannelObject extends DurableObject<Env> {
 
     for (let offset = 0; offset < deliveries.length; offset += 6) {
       const group = deliveries.slice(offset, offset + 6);
-      const sendable: DeliveryRow[] = [];
-      for (const delivery of group) {
-        if (
-          !delivery.device_token ||
-          delivery.current_token_version !== delivery.token_version
-        ) {
-          sql.exec(
-            `UPDATE event_deliveries SET status = 'permanent', updated_at = ?
-             WHERE idempotency_key = ? AND installation_id = ?`,
-            Date.now(),
-            eventID,
-            delivery.installation_id,
-          );
-          failed += 1;
-          continue;
-        }
-        sql.exec(
-          `UPDATE event_deliveries SET status = 'attempting',
-            attempt_count = attempt_count + 1, updated_at = ?
-           WHERE idempotency_key = ? AND installation_id = ?`,
-          Date.now(),
-          eventID,
-          delivery.installation_id,
+      const sendable = group
+        .map((delivery) =>
+          this.prepareNotification(eventID, delivery.installation_id, app),
+        )
+        .filter(
+          (value): value is NonNullable<typeof value> => value !== undefined,
         );
-        sendable.push(delivery);
-      }
 
       const results = await Promise.all(
-        sendable.map(async (delivery) => {
+        sendable.map(async (prepared) => {
+          const delivery = prepared.delivery;
           if (this.circuitOpen()) return circuitOpenResult();
           const result = await sendNotification(
             this.env,
             app,
             delivery.device_token ?? "",
-            payload,
+            prepared.payload,
             eventID,
+            fetch,
+            {
+              expiresAt: prepared.expiresAt,
+              priority: prepared.options.transportPriority ?? 10,
+              collapseKey: prepared.collapseKey,
+              beforeSubmit: () => {
+                const current = sql
+                  .exec<{
+                    token_version: number;
+                    delivery_policy: string;
+                  }>(
+                    "SELECT token_version, delivery_policy FROM devices WHERE installation_id = ?",
+                    delivery.installation_id,
+                  )
+                  .toArray()[0];
+                if (
+                  !current ||
+                  current.token_version !== delivery.token_version
+                )
+                  return { retire: true, due: Date.now() };
+                const decision = policyDecision(
+                  this.parsePolicy(current.delivery_policy),
+                  prepared.configuredOptions,
+                  Date.now(),
+                );
+                applyPresentationOptions(prepared.payload, {
+                  ...prepared.configuredOptions,
+                  interruptionLevel: decision.level,
+                });
+                return decision;
+              },
+            },
           );
-          this.recordApnsHealth(result);
+          if (
+            !["expired", "policy_retired", "policy_deferred"].includes(
+              result.reason,
+            )
+          )
+            this.recordApnsHealth(result);
           return result;
         }),
       );
       for (let index = 0; index < results.length; index += 1) {
         const result = results[index];
-        const delivery = sendable[index];
-        if (!result || !delivery) continue;
+        const prepared = sendable[index];
+        if (!result || !prepared) continue;
+        const delivery = prepared.delivery;
+        const completedAt = Date.now();
+        for (const { id: member, expiresAt } of prepared.members) {
+          // A local expiry means the summary was not submitted. Only its
+          // expired members retire; live members can be grouped again.
+          const restoreLiveMember =
+            result.reason === "expired" && expiresAt > completedAt;
+          sql.exec(
+            `UPDATE event_deliveries SET status = ?, updated_at = ?, next_due_at = ? WHERE idempotency_key = ? AND installation_id = ?`,
+            restoreLiveMember || result.deferredUntil !== undefined
+              ? "pending"
+              : result.accepted
+                ? "accepted"
+                : result.ambiguous
+                  ? "unknown"
+                  : result.retryable
+                    ? "transient"
+                    : "permanent",
+            completedAt,
+            result.deferredUntil ?? 0,
+            member,
+            delivery.installation_id,
+          );
+          if (member !== eventID) {
+            if (restoreLiveMember)
+              sql.exec(
+                `UPDATE delivery_batches SET state = 'pending', next_attempt_at = ?, updated_at = ?
+                 WHERE idempotency_key = ? AND batch_id = (
+                   SELECT batch_id FROM event_deliveries WHERE idempotency_key = ? AND installation_id = ?
+                 )`,
+                completedAt,
+                completedAt,
+                member,
+                member,
+                delivery.installation_id,
+              );
+            sql.exec(
+              `UPDATE delivery_batches SET state = 'completed' WHERE idempotency_key = ? AND NOT EXISTS (
+              SELECT 1 FROM event_deliveries d WHERE d.idempotency_key = delivery_batches.idempotency_key AND d.batch_id = delivery_batches.batch_id AND d.status IN ('pending', 'transient', 'attempting'))`,
+              member,
+            );
+            this.refreshEventState(member, 0);
+          }
+        }
         apnsLatencyTotalMs += result.latencyMs;
         apnsLatencyMaxMs = Math.max(apnsLatencyMaxMs, result.latencyMs);
         if (result.requestID) apnsRequestID = result.requestID;
         if (result.accepted) {
           accepted += 1;
-          sql.exec(
-            `UPDATE event_deliveries SET status = 'accepted', updated_at = ?
-             WHERE idempotency_key = ? AND installation_id = ?`,
-            Date.now(),
-            eventID,
-            delivery.installation_id,
-          );
           continue;
         }
+        if (result.deferredUntil !== undefined) continue;
         if (apnsReason === "none") {
           apnsReason = result.reason;
           apnsStatus = result.status;
         }
         apnsReasonCounts[result.reason] =
           (apnsReasonCounts[result.reason] ?? 0) + 1;
-        const status = result.retryable ? "transient" : "permanent";
         retryable ||= result.retryable;
         if (!result.retryable) failed += 1;
-        sql.exec(
-          `UPDATE event_deliveries SET status = ?, updated_at = ?
-           WHERE idempotency_key = ? AND installation_id = ?`,
-          status,
-          Date.now(),
-          eventID,
-          delivery.installation_id,
-        );
         if (this.applySafeCleanup(delivery, result)) invalidRemoved += 1;
       }
     }
 
+    const pendingDue = sql
+      .exec<{
+        due: number | null;
+      }>(
+        "SELECT MIN(next_due_at) AS due FROM event_deliveries WHERE idempotency_key = ? AND batch_id = ? AND status IN ('pending', 'transient')",
+        eventID,
+        batchID,
+      )
+      .one().due;
+    const held = pendingDue !== null && !retryable;
     sql.exec(
       `UPDATE delivery_batches SET state = ?, retry_count = retry_count + ?,
-        updated_at = ? WHERE idempotency_key = ? AND batch_id = ?`,
-      retryable ? "enqueued" : "completed",
+       next_attempt_at = ?, updated_at = ? WHERE idempotency_key = ? AND batch_id = ?`,
+      retryable ? "enqueued" : held ? "pending" : "completed",
       retryable ? 1 : 0,
+      pendingDue === null ? 0 : Math.max(Date.now(), pendingDue),
       Date.now(),
       eventID,
       batchID,
@@ -857,6 +1608,7 @@ export class ChannelObject extends DurableObject<Env> {
       ...(apnsRequestID ? { apnsRequestID } : {}),
       apnsStatus,
       event: event.event_name,
+      held,
       failed,
       invalidRemoved,
       retryable,
@@ -1092,7 +1844,7 @@ export class ChannelObject extends DurableObject<Env> {
       .exec<{ recover_at: number | null }>(
         `SELECT MIN(
           CASE
-            WHEN state = 'pending' THEN updated_at + ?
+            WHEN state = 'pending' THEN MAX(updated_at + ?, next_attempt_at)
             WHEN state = 'processing' THEN updated_at + ?
             WHEN state = 'enqueued' THEN updated_at + ?
             ELSE NULL
@@ -1112,7 +1864,15 @@ export class ChannelObject extends DurableObject<Env> {
         EVENT_RETENTION_MS,
       )
       .one()?.retention_at;
-    const candidates = [deliveryRecoverAt, retentionAt].filter(
+    const controlsAt = this.ctx.storage.sql
+      .exec<{
+        due: number | null;
+      }>(
+        "SELECT MIN(created_at + ?) AS due FROM notification_retirements",
+        EVENT_RETENTION_MS,
+      )
+      .one()?.due;
+    const candidates = [deliveryRecoverAt, retentionAt, controlsAt].filter(
       (value): value is number => value !== null && value !== undefined,
     );
     if (candidates.length > 0) {
@@ -1250,6 +2010,11 @@ export class ChannelObject extends DurableObject<Env> {
   private pruneEvents(): void {
     const cutoff = Date.now() - EVENT_RETENTION_MS;
     const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM notification_controls WHERE created_at <= ?", cutoff);
+    sql.exec(
+      "DELETE FROM notification_retirements WHERE created_at <= ?",
+      cutoff,
+    );
     sql.exec(
       `DELETE FROM event_deliveries WHERE idempotency_key IN (
         SELECT idempotency_key FROM events
@@ -1259,6 +2024,13 @@ export class ChannelObject extends DurableObject<Env> {
     );
     sql.exec(
       `DELETE FROM delivery_batches WHERE idempotency_key IN (
+        SELECT idempotency_key FROM events
+        WHERE created_at <= ? AND state = 'completed'
+      )`,
+      cutoff,
+    );
+    sql.exec(
+      `DELETE FROM notification_digest_keys WHERE idempotency_key IN (
         SELECT idempotency_key FROM events
         WHERE created_at <= ? AND state = 'completed'
       )`,

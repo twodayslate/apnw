@@ -17,6 +17,11 @@ export interface AppConfig {
     readonly shardCount: number;
     readonly shardVersion: number;
   };
+  // Enable only after validating the signed app's platform prerequisites.
+  readonly notificationCapabilities?: {
+    readonly timeSensitive: boolean;
+    readonly criticalAlerts: boolean;
+  };
   readonly notificationFallback: NotificationFallback;
 }
 

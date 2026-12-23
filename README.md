@@ -197,3 +197,13 @@ Follow [docs/deployment.md](docs/deployment.md). A production release is not
 complete until physical-device development and TestFlight flows both pass,
 queue/DLQ monitoring is active, and `/health` reports the intended environment
 and release version.
+
+### Recipient delivery policies
+
+Notification options support interruption levels, routing categories, absolute
+expiration, visual grouping, bounded coalescing, revisioned replacement, and
+pending cancellation. Registration owners control enabled state, quiet hours,
+time zone, and permitted urgency. Digests can use up to eight ordered grouping
+keys per event, with one delivery per installation across overlapping groups.
+See the [delivery contract](docs/notification-delivery.md)
+for API examples, scope/order guarantees, rollout, and client responsibilities.
