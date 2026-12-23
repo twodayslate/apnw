@@ -8,6 +8,7 @@ import {
   encodeBase64Url,
 } from "../src/auth";
 import { inboxBindingDigest } from "../src/inbox";
+import { CHANNEL_SCHEMA } from "../src/channel/schema";
 
 const appID = "chain_of_custody";
 const app = apps[appID];
@@ -19,11 +20,21 @@ const sender = (
 const secret = () =>
   encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 
-async function inbox() {
+async function inbox(fromSchema2 = false) {
   const capability = secret();
   const stub = env.CHANNELS.get(
     env.CHANNELS.idFromName(await deriveChannelName(appID, capability)),
   );
+  if (fromSchema2) {
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(CHANNEL_SCHEMA);
+      state.storage.sql.exec("DROP TABLE private_inbox");
+      state.storage.sql.exec("ALTER TABLE events DROP COLUMN sender_subject");
+      state.storage.sql.exec(
+        "UPDATE schema_metadata SET version = 2 WHERE singleton = 1",
+      );
+    });
+  }
   const registration = {
     appID,
     installationID: secret(),
@@ -116,6 +127,14 @@ describe("private notification inboxes", () => {
       state.storage.sql.exec("SELECT COUNT(*) AS count FROM devices").one(),
     );
     expect(count).toEqual({ count: 1 });
+    const versions = await runInDurableObject(stub, (_instance, state) =>
+      state.storage.sql
+        .exec(
+          "SELECT token_version, last_token_version FROM devices JOIN private_inbox USING (installation_id)",
+        )
+        .one(),
+    );
+    expect(versions).toEqual({ token_version: 3, last_token_version: 3 });
   });
 
   it("never converts an existing collaboration channel into a personal inbox", async () => {
@@ -126,6 +145,121 @@ describe("private notification inboxes", () => {
       ok: false,
       code: "not_found",
     });
+  });
+
+  it.each([
+    { removal: "unregister", deviceToken: "aabbccdd", fromSchema2: true },
+    { removal: "unregister", deviceToken: "11223344", fromSchema2: false },
+    { removal: "APNs cleanup", deviceToken: "aabbccdd", fromSchema2: false },
+    { removal: "APNs cleanup", deviceToken: "11223344", fromSchema2: false },
+  ])(
+    "does not revive queued deliveries after $removal with token $deviceToken",
+    async ({ removal, deviceToken, fromSchema2 }) => {
+      const { stub, registration } = await inbox(fromSchema2);
+      const publish = async () => {
+        const eventID = crypto.randomUUID();
+        expect(
+          (
+            await stub.publishInbox({
+              app,
+              appID,
+              event: "support.update",
+              clientCreatedAt: Date.now(),
+              fingerprint: eventID,
+              idempotencyKey: eventID,
+              senderSubject: "operator-123",
+            })
+          ).ok,
+        ).toBe(true);
+        return eventID;
+      };
+      const oldEventID = await publish();
+      const fetcher = vi.fn(
+        async (_input: RequestInfo | URL) =>
+          new Response(null, { status: 200 }),
+      );
+      vi.stubGlobal("fetch", fetcher);
+      if (removal === "unregister") {
+        expect(
+          await stub.unregisterDevice(
+            registration.installationID,
+            registration.installationDigest,
+          ),
+        ).toMatchObject({ ok: true, removed: true });
+      } else {
+        fetcher.mockImplementationOnce(async () =>
+          Response.json(
+            {
+              reason: "Unregistered",
+              timestamp: Date.now() + 1_000,
+            },
+            { status: 410 },
+          ),
+        );
+        const cleanupEventID = await publish();
+        expect(await stub.deliverBatch(cleanupEventID, 0, app)).toMatchObject({
+          invalidRemoved: 1,
+        });
+        fetcher.mockClear();
+      }
+      const retained = await runInDurableObject(
+        stub,
+        (_instance, state) =>
+          state.storage.sql.exec("SELECT COUNT(*) AS count FROM devices").one()
+            .count,
+      );
+      expect(retained).toBe(0);
+      expect(
+        (await stub.provisionInbox({ ...registration, deviceToken })).ok,
+      ).toBe(true);
+      expect(
+        (await stub.provisionInbox({ ...registration, deviceToken })).ok,
+      ).toBe(true);
+      expect(await stub.deliverBatch(oldEventID, 0, app)).toMatchObject({
+        accepted: 0,
+        failed: 1,
+        retryable: false,
+      });
+      expect(fetcher).not.toHaveBeenCalled();
+      const newEventID = await publish();
+      expect(await stub.deliverBatch(newEventID, 0, app)).toMatchObject({
+        accepted: 1,
+      });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(String(fetcher.mock.calls[0]?.[0])).toContain(
+        `/3/device/${deviceToken}`,
+      );
+      const versions = await runInDurableObject(stub, (_instance, state) =>
+        state.storage.sql
+          .exec(
+            "SELECT token_version, last_token_version FROM devices JOIN private_inbox USING (installation_id)",
+          )
+          .one(),
+      );
+      expect(versions).toEqual({ token_version: 2, last_token_version: 2 });
+    },
+  );
+
+  it("keeps pending deliveries valid for a repeated token callback", async () => {
+    const { stub, registration } = await inbox();
+    const eventID = crypto.randomUUID();
+    await stub.publishInbox({
+      app,
+      appID,
+      event: "support.update",
+      clientCreatedAt: Date.now(),
+      fingerprint: eventID,
+      idempotencyKey: eventID,
+      senderSubject: "operator-123",
+    });
+    expect((await stub.provisionInbox(registration)).ok).toBe(true);
+    const fetcher = vi.fn(async () => new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", fetcher);
+    expect(await stub.deliverBatch(eventID, 0, app)).toMatchObject({
+      accepted: 1,
+      failed: 0,
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
   });
 
   it("sends only to the selected inbox and retains an audit record without credentials", async () => {

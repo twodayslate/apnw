@@ -19,7 +19,8 @@ export const CHANNEL_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         app_id TEXT NOT NULL,
         installation_id TEXT NOT NULL,
-        installation_capability_digest TEXT NOT NULL
+        installation_capability_digest TEXT NOT NULL,
+        last_token_version INTEGER NOT NULL DEFAULT 0 CHECK (last_token_version >= 0)
       );
       ALTER TABLE events ADD COLUMN sender_subject TEXT;
     `,
@@ -39,7 +40,8 @@ export const CHANNEL_SCHEMA = `
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     app_id TEXT NOT NULL,
     installation_id TEXT NOT NULL,
-    installation_capability_digest TEXT NOT NULL
+    installation_capability_digest TEXT NOT NULL,
+    last_token_version INTEGER NOT NULL DEFAULT 0 CHECK (last_token_version >= 0)
   );
 
   CREATE TABLE IF NOT EXISTS devices (

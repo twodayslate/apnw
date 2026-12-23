@@ -73,6 +73,7 @@ interface InboxRow extends Record<string, SqlStorageValue> {
   app_id: string;
   installation_id: string;
   installation_capability_digest: string;
+  last_token_version: number;
 }
 
 export interface PublishSuccess {
@@ -188,6 +189,7 @@ export class ChannelObject extends DurableObject<Env> {
     installationID: string,
     deviceToken: string,
     installationCapabilityDigest: string,
+    initialTokenVersion = 1,
   ): RegistrationResult {
     if (!this.isUsable()) return { ok: false, code: "not_found" };
     const limit = this.takeRateLimit(
@@ -222,7 +224,10 @@ export class ChannelObject extends DurableObject<Env> {
     const tokenOwner = sql
       .exec<{
         installation_id: string;
-      }>("SELECT installation_id FROM devices WHERE device_token = ?", deviceToken)
+      }>(
+        "SELECT installation_id FROM devices WHERE device_token = ?",
+        deviceToken,
+      )
       .toArray()[0];
     if (tokenOwner && tokenOwner.installation_id !== installationID) {
       return { ok: false, code: "credential_conflict" };
@@ -234,7 +239,7 @@ export class ChannelObject extends DurableObject<Env> {
     );
     const tokenVersion = existing
       ? existing.token_version + (tokenReplaced ? 1 : 0)
-      : 1;
+      : initialTokenVersion;
     sql.exec(
       `INSERT INTO devices(
         installation_id, installation_capability_digest, device_token,
@@ -355,7 +360,8 @@ export class ChannelObject extends DurableObject<Env> {
             input.adminDigest,
           );
           this.ctx.storage.sql.exec(
-            "INSERT INTO private_inbox VALUES (1, ?, ?, ?)",
+            `INSERT INTO private_inbox(singleton, app_id, installation_id, installation_capability_digest)
+             VALUES (1, ?, ?, ?)`,
             input.appID,
             input.installationID,
             input.installationDigest,
@@ -365,11 +371,20 @@ export class ChannelObject extends DurableObject<Env> {
           input.installationID,
           input.deviceToken,
           input.installationDigest,
+          (inbox?.last_token_version ?? 0) + 1,
         );
         if (!registration.ok) {
           failure = registration;
           throw new Error("Inbox registration rejected");
         }
+        // The reservation outlives unregistration and APNs cleanup. Never reuse
+        // a generation that an earlier delivery snapshot can still reference.
+        this.ctx.storage.sql.exec(
+          `UPDATE private_inbox SET last_token_version = (
+             SELECT token_version FROM devices WHERE installation_id = ?
+           ) WHERE singleton = 1`,
+          input.installationID,
+        );
         return { ok: true as const, alreadyProvisioned };
       });
     } catch (error) {
@@ -716,7 +731,10 @@ export class ChannelObject extends DurableObject<Env> {
       .exec<{
         event_data: string;
         event_name: string;
-      }>("SELECT event_name, event_data FROM events WHERE idempotency_key = ?", eventID)
+      }>(
+        "SELECT event_name, event_data FROM events WHERE idempotency_key = ?",
+        eventID,
+      )
       .toArray()[0];
     if (!event) return empty();
     const payload = buildPayload(
@@ -1121,7 +1139,7 @@ export class ChannelObject extends DurableObject<Env> {
   private inbox(): InboxRow | undefined {
     return this.ctx.storage.sql
       .exec<InboxRow>(
-        "SELECT app_id, installation_id, installation_capability_digest FROM private_inbox WHERE singleton = 1",
+        "SELECT app_id, installation_id, installation_capability_digest, last_token_version FROM private_inbox WHERE singleton = 1",
       )
       .toArray()[0];
   }
@@ -1198,7 +1216,10 @@ export class ChannelObject extends DurableObject<Env> {
       .exec<{
         window_started_at: number;
         request_count: number;
-      }>("SELECT window_started_at, request_count FROM rate_limits WHERE operation = ?", operation)
+      }>(
+        "SELECT window_started_at, request_count FROM rate_limits WHERE operation = ?",
+        operation,
+      )
       .toArray()[0];
     if (!row || now - row.window_started_at >= windowMs) {
       sql.exec(

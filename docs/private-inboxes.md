@@ -67,6 +67,11 @@ Queued work checks the current registration before delivery. A push already
 accepted by APNs cannot be recalled. Destroy local credentials when retiring
 the installation; use fresh ones for a new identity context.
 
+Re-registering after removal starts a new delivery generation, including when
+APNs cleanup removed the old token. Earlier queued deliveries cannot target the
+new registration. Repeating registration with the same active token preserves
+its generation and pending deliveries.
+
 ## Trusted operator sender
 
 APNW exports the named `NotificationSender` WorkerEntrypoint. There is no public
