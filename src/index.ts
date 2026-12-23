@@ -1,3 +1,5 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { inboxBindingDigest } from "./inbox";
 import { ProvisioningObject } from "./appattest/ProvisioningObject";
 import { callShared } from "./appattest/shared";
 import {
@@ -6,7 +8,7 @@ import {
 } from "./appattest/verifier";
 import { getProviderToken } from "./apns/jwt";
 import { buildPayload } from "./apns/payload";
-import { getApp, type AppConfig } from "./apps";
+import { apps, getApp, type AppConfig } from "./apps";
 import {
   AuthenticationError,
   capabilityDigest,
@@ -21,22 +23,16 @@ import {
 import {
   ChannelObject,
   type DeliveryResult,
+  type PublishSuccess,
 } from "./channel/ChannelObject";
-import {
-  writeApnsReasonMetrics,
-  writeMetric,
-} from "./observability/analytics";
+import { writeApnsReasonMetrics, writeMetric } from "./observability/analytics";
 import { requireEventData, requireEventName } from "./event";
 import {
   parseSampleRate,
   writeCompletionLog,
   type LogDetails,
 } from "./observability/logger";
-import type {
-  DeliveryQueueMessage,
-  Env,
-  RequestContext,
-} from "./types";
+import type { DeliveryQueueMessage, Env, RequestContext } from "./types";
 import {
   emptyBodyOnly,
   HttpError,
@@ -60,8 +56,7 @@ const QUEUE_MESSAGE_CONCURRENCY = 4;
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const context: RequestContext = {
-      colo:
-        typeof request.cf?.colo === "string" ? request.cf.colo : undefined,
+      colo: typeof request.cf?.colo === "string" ? request.cf.colo : undefined,
       deployment: env.APNS_ENVIRONMENT,
       operation: "not_found",
       requestID: crypto.randomUUID(),
@@ -136,11 +131,7 @@ async function processQueueMessage(
       body.channelID,
     );
     const stub = env.CHANNELS.get(env.CHANNELS.idFromString(body.channelID));
-    const result = await stub.deliverBatch(
-      body.eventID,
-      body.batchID,
-      app,
-    );
+    const result = await stub.deliverBatch(body.eventID, body.batchID, app);
     if (result.retryable) {
       message.retry({ delaySeconds: retryDelay(message.attempts) });
     } else {
@@ -161,9 +152,7 @@ async function processQueueMessage(
       apnsReason: result.apnsReason,
       apnsReasonCounts: result.apnsReasonCounts,
       apnsStatus: result.apnsStatus,
-      ...(result.apnsRequestID
-        ? { apnsRequestID: result.apnsRequestID }
-        : {}),
+      ...(result.apnsRequestID ? { apnsRequestID: result.apnsRequestID } : {}),
       apnsLatencyTotalMs: result.apnsLatencyTotalMs,
       apnsLatencyMaxMs: result.apnsLatencyMaxMs,
     });
@@ -171,9 +160,7 @@ async function processQueueMessage(
     message.retry({ delaySeconds: retryDelay(message.attempts) });
     emitTelemetry(env, context, {
       outcome:
-        message.attempts >= 10
-          ? "exception_near_dlq"
-          : "delivery_exception",
+        message.attempts >= 10 ? "exception_near_dlq" : "delivery_exception",
       httpStatus: 503,
     });
   }
@@ -219,7 +206,7 @@ async function route(
   }
 
   const match = url.pathname.match(
-    /^\/v1\/apps\/([a-z0-9_]+)\/(app-attest\/challenge|app-attest\/keys|channel|device|events)$/,
+    /^\/v1\/apps\/([a-z0-9_]+)\/(app-attest\/challenge|app-attest\/keys|channel|inbox|device|events)$/,
   );
   if (!match) throw new HttpError(404, "not_found", "Not found");
   const appID = match[1] ?? "";
@@ -230,16 +217,42 @@ async function route(
 
   if (resource === "app-attest/challenge" && request.method === "POST") {
     context.operation = "app_attest_challenge";
-    const body = await readJsonObject(request, ["purpose", "keyID"]);
+    const body = await readJsonObject(request, [
+      "purpose",
+      "keyID",
+      "installationID",
+      "deviceToken",
+    ]);
     const purpose = body.purpose;
     if (
       purpose !== "attest_key" &&
-      purpose !== "provision_channel"
+      purpose !== "provision_channel" &&
+      purpose !== "provision_inbox"
+    ) {
+      throw new HttpError(400, "invalid_request", "Invalid request");
+    }
+    if (
+      purpose !== "provision_inbox" &&
+      (body.installationID !== undefined || body.deviceToken !== undefined)
     ) {
       throw new HttpError(400, "invalid_request", "Invalid request");
     }
     const keyID = readKeyID(body.keyID);
     let bindingDigest: string | undefined;
+    if (purpose === "provision_inbox") {
+      const channel = await resolveChannel(request, env, context, appID);
+      bindingDigest = await inboxBindingDigest({
+        appID,
+        environment: env.APNS_ENVIRONMENT,
+        channelCapability: channel.capability,
+        administratorCapability: readAdminCapability(request),
+        installationCapability: readInstallationCapability(request),
+        installationID: requireInstallationID(
+          String(body.installationID ?? ""),
+        ),
+        deviceToken: requireDeviceToken(body.deviceToken),
+      });
+    }
     if (purpose === "provision_channel") {
       const channel = await resolveChannel(request, env, context, appID);
       const adminCapability = readAdminCapability(request);
@@ -283,17 +296,9 @@ async function route(
     ]);
     const keyID = readKeyID(body.keyID);
     const challengeID = requireUUID(body.challengeID);
-    const attestation = requireBase64(
-      body.attestationObject,
-      64 * 1_024,
-    );
+    const attestation = requireBase64(body.attestationObject, 64 * 1_024);
     const result = await (
-      await provisioningStub(
-      env,
-      app,
-      appID,
-      keyID,
-      )
+      await provisioningStub(env, app, appID, keyID)
     ).registerKey({
       app,
       appID,
@@ -316,14 +321,70 @@ async function route(
 
   const channel = await resolveChannel(request, env, context, appID);
 
+  if (resource === "inbox" && request.method === "PUT") {
+    context.operation = "provision_channel";
+    const administratorCapability = readAdminCapability(request);
+    const installationCapability = readInstallationCapability(request);
+    const body = await readJsonObject(request, [
+      "keyID",
+      "challengeID",
+      "assertion",
+      "installationID",
+      "deviceToken",
+    ]);
+    const keyID = readKeyID(body.keyID);
+    const installationID = requireInstallationID(
+      String(body.installationID ?? ""),
+    );
+    const deviceToken = requireDeviceToken(body.deviceToken);
+    const bindingDigest = await inboxBindingDigest({
+      appID,
+      environment: env.APNS_ENVIRONMENT,
+      channelCapability: channel.capability,
+      administratorCapability,
+      installationCapability,
+      installationID,
+      deviceToken,
+    });
+    const verification = await (
+      await provisioningStub(env, app, appID, keyID)
+    ).verifyProvision({
+      app,
+      appID,
+      keyID,
+      bindingDigest,
+      assertion: requireBase64(body.assertion, 16 * 1_024),
+      challengeID: requireUUID(body.challengeID),
+    });
+    if (!verification.ok) return provisioningFailure(verification);
+    const result = await channel.stub.provisionInbox({
+      appID,
+      installationID,
+      deviceToken,
+      adminDigest: await capabilityDigest(
+        "admin",
+        appID,
+        administratorCapability,
+      ),
+      installationDigest: await capabilityDigest(
+        "installation",
+        appID,
+        installationCapability,
+      ),
+    });
+    if (!result.ok) return mutationFailure(result);
+    const status = result.alreadyProvisioned ? 200 : 201;
+    return ok(
+      { registered: true, recipientID: channel.stub.id.toString() },
+      { outcome: "inbox_registered", httpStatus: status },
+      status,
+    );
+  }
+
   if (resource === "channel" && request.method === "PUT") {
     context.operation = "provision_channel";
     const adminCapability = readAdminCapability(request);
-    const adminDigest = await capabilityDigest(
-      "admin",
-      appID,
-      adminCapability,
-    );
+    const adminDigest = await capabilityDigest("admin", appID, adminCapability);
     const body = await readJsonObject(request, [
       "keyID",
       "challengeID",
@@ -337,12 +398,7 @@ async function route(
       adminCapability,
     );
     const verification = await (
-      await provisioningStub(
-      env,
-      app,
-      appID,
-      keyID,
-      )
+      await provisioningStub(env, app, appID, keyID)
     ).verifyProvision({
       app,
       appID,
@@ -467,78 +523,7 @@ async function route(
     });
     if (!result.ok) return mutationFailure(result);
 
-    let deliveryDetails: DeliveryResult | undefined;
-    if (result.mode === "direct" && result.pendingBatchIDs.length === 1) {
-      deliveryDetails = await channel.stub.deliverBatch(
-        result.eventID,
-        result.pendingBatchIDs[0] ?? 0,
-        app,
-      );
-      if (deliveryDetails.retryable) {
-        await enqueueBatches(
-          env,
-          appID,
-          channel.stub.id.toString(),
-          result.eventID,
-          result.pendingBatchIDs,
-        );
-        await channel.stub.markEnqueued(
-          result.eventID,
-          result.pendingBatchIDs,
-        );
-      }
-    } else if (result.pendingBatchIDs.length > 0) {
-      await enqueueBatches(
-        env,
-        appID,
-        channel.stub.id.toString(),
-        result.eventID,
-        result.pendingBatchIDs,
-      );
-      await channel.stub.markEnqueued(result.eventID, result.pendingBatchIDs);
-    }
-
-    const responseState =
-      deliveryDetails && !deliveryDetails.retryable
-        ? "completed"
-        : result.state;
-    const responseStatus =
-      result.mode === "queued" ||
-      deliveryDetails?.retryable ||
-      responseState !== "completed"
-        ? 202
-        : 200;
-    return ok(
-      {
-        eventID: result.eventID,
-        deliveryMode:
-          deliveryDetails?.retryable ? "queued" : result.mode,
-        state: responseState,
-      },
-      {
-        outcome: "accepted",
-        httpStatus: responseStatus,
-        event,
-        idempotency: result.idempotency,
-        targetCount: result.idempotency === "new" ? result.targetCount : 0,
-        ...(deliveryDetails
-          ? {
-              acceptedCount: deliveryDetails.accepted,
-              failedCount: deliveryDetails.failed,
-              invalidTokenRemovalCount: deliveryDetails.invalidRemoved,
-              apnsReason: deliveryDetails.apnsReason,
-              apnsReasonCounts: deliveryDetails.apnsReasonCounts,
-              apnsStatus: deliveryDetails.apnsStatus,
-              ...(deliveryDetails.apnsRequestID
-                ? { apnsRequestID: deliveryDetails.apnsRequestID }
-                : {}),
-              apnsLatencyTotalMs: deliveryDetails.apnsLatencyTotalMs,
-              apnsLatencyMaxMs: deliveryDetails.apnsLatencyMaxMs,
-            }
-          : {}),
-      },
-      responseStatus,
-    );
+    return finishPublication(env, app, appID, event, channel, result);
   }
 
   if (resource === "channel" && request.method === "DELETE") {
@@ -564,6 +549,82 @@ async function route(
   throw new HttpError(404, "not_found", "Not found");
 }
 
+async function finishPublication(
+  env: Env,
+  app: AppConfig,
+  appID: string,
+  event: string,
+  channel: { stub: DurableObjectStub<ChannelObject> },
+  result: PublishSuccess,
+): Promise<Completed> {
+  let deliveryDetails: DeliveryResult | undefined;
+  if (result.mode === "direct" && result.pendingBatchIDs.length === 1) {
+    deliveryDetails = await channel.stub.deliverBatch(
+      result.eventID,
+      result.pendingBatchIDs[0] ?? 0,
+      app,
+    );
+    if (deliveryDetails.retryable) {
+      await enqueueBatches(
+        env,
+        appID,
+        channel.stub.id.toString(),
+        result.eventID,
+        result.pendingBatchIDs,
+      );
+      await channel.stub.markEnqueued(result.eventID, result.pendingBatchIDs);
+    }
+  } else if (result.pendingBatchIDs.length > 0) {
+    await enqueueBatches(
+      env,
+      appID,
+      channel.stub.id.toString(),
+      result.eventID,
+      result.pendingBatchIDs,
+    );
+    await channel.stub.markEnqueued(result.eventID, result.pendingBatchIDs);
+  }
+
+  const responseState =
+    deliveryDetails && !deliveryDetails.retryable ? "completed" : result.state;
+  const responseStatus =
+    result.mode === "queued" ||
+    deliveryDetails?.retryable ||
+    responseState !== "completed"
+      ? 202
+      : 200;
+  return ok(
+    {
+      eventID: result.eventID,
+      deliveryMode: deliveryDetails?.retryable ? "queued" : result.mode,
+      state: responseState,
+    },
+    {
+      outcome: "accepted",
+      httpStatus: responseStatus,
+      event,
+      idempotency: result.idempotency,
+      targetCount: result.idempotency === "new" ? result.targetCount : 0,
+      ...(deliveryDetails
+        ? {
+            acceptedCount: deliveryDetails.accepted,
+            failedCount: deliveryDetails.failed,
+            invalidTokenRemovalCount: deliveryDetails.invalidRemoved,
+            apnsReason: deliveryDetails.apnsReason,
+            apnsReasonCounts: deliveryDetails.apnsReasonCounts,
+            apnsStatus: deliveryDetails.apnsStatus,
+            ...(deliveryDetails.apnsRequestID
+              ? { apnsRequestID: deliveryDetails.apnsRequestID }
+              : {}),
+            apnsLatencyTotalMs: deliveryDetails.apnsLatencyTotalMs,
+            apnsLatencyMaxMs: deliveryDetails.apnsLatencyMaxMs,
+          }
+        : {}),
+    },
+    responseStatus,
+  );
+}
+
 export function environmentConsistent(env: Env): boolean {
   return (
     (env.APNS_ENVIRONMENT === "development" ||
@@ -578,8 +639,7 @@ export function runtimeConfigurationConsistent(env: Env): boolean {
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(env.SERVICE_VERSION)) return false;
   return (
     env.APNS_ENVIRONMENT !== "production" ||
-    (env.SERVICE_VERSION !== "local" &&
-      env.SERVICE_VERSION !== "unset")
+    (env.SERVICE_VERSION !== "local" && env.SERVICE_VERSION !== "unset")
   );
 }
 
@@ -600,11 +660,7 @@ export async function runtimeReady(env: Env): Promise<boolean> {
     await Promise.all([
       callShared(env, "", "health", {}),
       channelReference(env.LOG_CORRELATION_KEY, "readiness"),
-      getProviderToken(
-        env.APNS_TEAM_ID,
-        env.APNS_KEY_ID,
-        env.APNS_KEY_P8,
-      ),
+      getProviderToken(env.APNS_TEAM_ID, env.APNS_KEY_ID, env.APNS_KEY_P8),
       getProviderToken(
         env.APNS_TEAM_ID,
         env.DEVICECHECK_KEY_ID,
@@ -672,9 +728,7 @@ export async function provisioningShard(
   const input = new Uint8Array(appBytes.byteLength + keyBytes.byteLength);
   input.set(appBytes);
   input.set(keyBytes, appBytes.byteLength);
-  const digest = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", input),
-  );
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
   let shard = 0;
   for (const byte of digest) {
     shard = (shard * 256 + byte) % shardCount;
@@ -708,13 +762,9 @@ function mutationFailure(result: {
   retryAfter?: number;
 }): Completed {
   if (result.code === "rate_limited") {
-    return error(
-      429,
-      "rate_limited",
-      "Too many requests",
-      "rate_limited",
-      { "retry-after": String(result.retryAfter ?? 1) },
-    );
+    return error(429, "rate_limited", "Too many requests", "rate_limited", {
+      "retry-after": String(result.retryAfter ?? 1),
+    });
   }
   if (result.code === "idempotency_conflict") {
     return error(
@@ -725,34 +775,62 @@ function mutationFailure(result: {
     );
   }
   if (result.code === "credential_conflict") {
-    return error(409, "conflict", "Request conflicts with existing state", "conflict");
+    return error(
+      409,
+      "conflict",
+      "Request conflicts with existing state",
+      "conflict",
+    );
   }
   return error(404, "not_found", "Not found", "authentication_rejected");
 }
 
 function provisioningFailure(result: {
   ok: false;
-  code: "invalid_attestation" | "build_not_allowed" | "rate_limited" | "verification_unavailable" | "enrollment_required";
+  code:
+    | "invalid_attestation"
+    | "build_not_allowed"
+    | "rate_limited"
+    | "verification_unavailable"
+    | "enrollment_required";
   buildPolicyId?: string;
   registered?: boolean;
   retryAfter?: number;
 }): Completed {
-  if (result.code === "enrollment_required") return error(409, "enrollment_required", "Fresh app enrollment required", "attestation_rejected");
+  if (result.code === "enrollment_required")
+    return error(
+      409,
+      "enrollment_required",
+      "Fresh app enrollment required",
+      "attestation_rejected",
+    );
   if (result.code === "build_not_allowed") {
     return {
-      response: json({ error: { code: result.code, message: "App build not allowed", buildPolicyId: result.buildPolicyId, registered: result.registered } }, 403),
+      response: json(
+        {
+          error: {
+            code: result.code,
+            message: "App build not allowed",
+            buildPolicyId: result.buildPolicyId,
+            registered: result.registered,
+          },
+        },
+        403,
+      ),
       details: { outcome: "attestation_rejected", httpStatus: 403 },
     };
   }
-  if (result.code === "verification_unavailable") return error(503, "unavailable", "Service unavailable", "attestation_unavailable");
+  if (result.code === "verification_unavailable")
+    return error(
+      503,
+      "unavailable",
+      "Service unavailable",
+      "attestation_unavailable",
+    );
   return result.code === "rate_limited"
-    ? error(
-        429,
-        "rate_limited",
-        "Too many requests",
-        "rate_limited",
-        { "retry-after": String(result.retryAfter ?? 1) },
-      )
+    ? error(429, "rate_limited", "Too many requests", "rate_limited", {
+        "retry-after": String(result.retryAfter ?? 1),
+      })
     : error(404, "not_found", "Not found", "attestation_rejected");
 }
 
@@ -920,9 +998,7 @@ function queueContext(env: Env, appID?: string): RequestContext {
   };
 }
 
-function isDeliveryQueueMessage(
-  value: unknown,
-): value is DeliveryQueueMessage {
+function isDeliveryQueueMessage(value: unknown): value is DeliveryQueueMessage {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Partial<DeliveryQueueMessage>;
   return (
@@ -945,11 +1021,7 @@ function emitTelemetry(
   details: LogDetails,
 ): void {
   try {
-    writeCompletionLog(
-      context,
-      details,
-      parseSampleRate(env.LOG_SAMPLE_RATE),
-    );
+    writeCompletionLog(context, details, parseSampleRate(env.LOG_SAMPLE_RATE));
   } catch {
     telemetryWarning(context, "completion_log_failed");
   }
@@ -1008,5 +1080,102 @@ function telemetryWarning(
     });
   } catch {
     // Telemetry must never alter request or delivery behavior.
+  }
+}
+
+// Bind only this named entrypoint to the operator-facing backend. There is no
+// HTTP route for sending to recipient IDs, and possession of an ID grants no access.
+export class NotificationSender extends WorkerEntrypoint<Env> {
+  configuration() {
+    if (!runtimeConfigurationConsistent(this.env))
+      throw new Error("Service unavailable");
+    return {
+      environment: this.env.APNS_ENVIRONMENT,
+      apps: Object.entries(apps).map(([appID, app]) => ({
+        appID,
+        title: app.notificationFallback.title,
+      })),
+    };
+  }
+
+  async send(request: Request): Promise<Response> {
+    const env = this.env;
+    const context = queueContext(env);
+    context.operation = "publish";
+    let completed: Completed;
+    try {
+      if (!runtimeConfigurationConsistent(env)) {
+        throw new HttpError(503, "misconfigured", "Service unavailable");
+      }
+      if (request.method !== "POST")
+        throw new HttpError(405, "invalid_request", "POST required");
+      const body = await readJsonObject(request, [
+        "appID",
+        "environment",
+        "recipientID",
+        "event",
+        "data",
+      ]);
+      if (body.environment !== env.APNS_ENVIRONMENT) {
+        throw new HttpError(
+          409,
+          "environment_mismatch",
+          "Notification environment does not match",
+        );
+      }
+      const appID = typeof body.appID === "string" ? body.appID : "";
+      const app = getApp(appID);
+      if (
+        !Object.hasOwn(apps, appID) ||
+        !app ||
+        typeof body.recipientID !== "string" ||
+        !/^[0-9a-f]{64}$/.test(body.recipientID)
+      ) {
+        throw new HttpError(404, "not_found", "Not found");
+      }
+      const senderSubject = request.headers.get("x-notification-actor") ?? "";
+      if (!/^[A-Za-z0-9._:@-]{1,200}$/.test(senderSubject)) {
+        throw new HttpError(
+          400,
+          "invalid_request",
+          "Verified sender subject required",
+        );
+      }
+      context.appID = appID;
+      const event = requireEventName(body.event);
+      const { data, dataJSON } = requireEventData(body.data);
+      buildPayload(app, event, data);
+      const idempotencyKey = requireIdempotencyKey(request);
+      const clientCreatedAt = requireEventCreatedAt(request);
+      const fingerprint = await requestFingerprint(
+        event,
+        dataJSON,
+        clientCreatedAt,
+      );
+      let recipient: DurableObjectId;
+      try {
+        recipient = env.CHANNELS.idFromString(body.recipientID);
+      } catch {
+        throw new HttpError(404, "not_found", "Not found");
+      }
+      const stub = env.CHANNELS.get(recipient);
+      const result = await stub.publishInbox({
+        app,
+        appID,
+        event,
+        dataJSON,
+        clientCreatedAt,
+        fingerprint,
+        idempotencyKey,
+        senderSubject,
+      });
+      completed = result.ok
+        ? await finishPublication(env, app, appID, event, { stub }, result)
+        : mutationFailure(result);
+    } catch (error) {
+      completed = handleError(error);
+    }
+    emitTelemetry(env, context, completed.details);
+    return withSecurityHeaders(completed.response, context.requestID);
   }
 }

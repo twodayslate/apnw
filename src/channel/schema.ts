@@ -2,7 +2,7 @@ import type { SchemaMigration } from "../storage/schema";
 
 // Increment this value for each shipped schema and append the sequential
 // migration to CHANNEL_SCHEMA_MIGRATIONS.
-export const CHANNEL_SCHEMA_VERSION = 2;
+export const CHANNEL_SCHEMA_VERSION = 3;
 
 export const CHANNEL_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
@@ -10,6 +10,20 @@ export const CHANNEL_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
     toVersion: 2,
     statements:
       "ALTER TABLE events ADD COLUMN event_data TEXT NOT NULL DEFAULT '{}';",
+  },
+  {
+    fromVersion: 2,
+    toVersion: 3,
+    statements: `
+      CREATE TABLE private_inbox (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        app_id TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        installation_capability_digest TEXT NOT NULL,
+        last_token_version INTEGER NOT NULL DEFAULT 0 CHECK (last_token_version >= 0)
+      );
+      ALTER TABLE events ADD COLUMN sender_subject TEXT;
+    `,
   },
 ];
 
@@ -21,6 +35,14 @@ export const CHANNEL_SCHEMA = `
 
   INSERT OR IGNORE INTO schema_metadata(singleton, version)
     VALUES (1, ${CHANNEL_SCHEMA_VERSION});
+
+  CREATE TABLE IF NOT EXISTS private_inbox (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    app_id TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    installation_capability_digest TEXT NOT NULL,
+    last_token_version INTEGER NOT NULL DEFAULT 0 CHECK (last_token_version >= 0)
+  );
 
   CREATE TABLE IF NOT EXISTS devices (
     installation_id TEXT PRIMARY KEY,
@@ -40,6 +62,7 @@ export const CHANNEL_SCHEMA = `
     request_fingerprint TEXT NOT NULL,
     event_name TEXT NOT NULL,
     event_data TEXT NOT NULL,
+    sender_subject TEXT,
     client_created_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     completed_at INTEGER,

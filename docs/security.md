@@ -144,3 +144,12 @@ If a channel capability is exposed, remove the unauthorized member in the
 authoritative app workflow, close the old APNW channel with the administrator
 capability, create a new channel and capabilities, and distribute them only
 after membership revocation is confirmed.
+
+## Private inbox authority
+
+Private inboxes reserve one installation owner and reject shared-channel
+publication and registration. A recipient ID is an address, not a credential.
+The `NotificationSender` service binding is privileged authority; grant it only
+to servers that validate operator identity and app/environment permissions.
+See [private inboxes](private-inboxes.md) for credential lifecycle, audit
+retention, revocation limits, and deployment boundaries.
