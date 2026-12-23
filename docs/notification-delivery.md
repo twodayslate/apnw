@@ -40,7 +40,7 @@ is also the stable notification ID in `apnw.notificationID`.
 | `threadID` | Visual grouping using Apple's `thread-id`. Individual alerts remain individual. |
 | `replacement` | Logical key and nonnegative safe-integer revision. Higher revisions retire earlier pending revisions atomically. |
 | `supersedes` | Up to 32 UUIDv4 notification IDs to retire in the same transaction. Must not include this notification's own ID. |
-| `coalesce` | `{key, mode, windowSeconds, revision?}`; described below. |
+| `coalesce` | `{key, mode, windowSeconds, revision?}` or `{keys, mode: "digest", windowSeconds}`; described below. |
 | `transportPriority` | `5` or `10` (default). Independent of interruption level. |
 
 Opaque category/thread/replacement/coalescing keys are 1–64 ASCII characters
@@ -139,8 +139,8 @@ Recipient handling is authoritative:
   may request discard, but cannot request passive delivery around this policy.
 - `passive`: allow a passive alert during quiet hours if passive is permitted.
   A publisher may instead request defer or discard.
-- `combine`: defer during quiet hours; combine only events opting into the same
-  digest key/window. Events without digest metadata defer individually. APNW
+- `combine`: defer during quiet hours; combine only eligible events sharing a
+  digest key. Events without digest metadata defer individually. APNW
   never invents a domain grouping or combines protected content itself.
 
 An explicit recipient urgent exception permits that effective level during
@@ -158,12 +158,51 @@ its original acceptance time plus this window, and after quiet hours if held.
 - `mode: "latest"` requires `revision`. Within a logical coalescing key, a higher
   revision retires older pending revisions. Same/lower revisions with a new
   notification ID are retired. Retry the original ID for the same revision.
+  This mode requires a single `key`; multiple-key replacement is not defined.
 - `mode: "digest"` prohibits `revision`. At release, combine up to 16 eligible
-  pending events for the same installation generation, sender, key, category,
+  pending events for the same installation generation, sender, selected key, category,
   thread, requested level/sound, handling, and transport priority. Remaining
   members form subsequent bounded summaries. Cancellation/expiration of a
   member before submission excludes it. Members retain independent lifecycle
   records until the summary submission; a crash cannot revive those claimed.
+
+Digests accept either the existing `key` string or an ordered `keys` array of
+1–8 opaque keys, never both. Duplicates are removed while preserving first
+occurrence. For example, comments may prefer a record digest and fall back to
+a project digest:
+
+```json
+{
+  "category": "comments",
+  "threadID": "project:42",
+  "coalesce": {
+    "keys": ["record:123:comments", "project:42:comments"],
+    "mode": "digest",
+    "windowSeconds": 60
+  }
+}
+```
+
+The event whose delivery is being prepared leads the group. APNW tries its keys
+in order and selects the first with eligible compatible peers. Every member
+must share that selected key; overlaps do not transitively merge unrelated
+groups. A member may be claimed by another leader before its own turn, so key
+order is a leader preference, not a global grouping guarantee. Once accepted
+or ambiguously submitted for an installation, the event cannot join a second
+summary through another key. Transient failures remain retryable.
+
+The existing single delivery row per event/installation owns all memberships:
+consumption, cancellation, replacement, expiry, and generation changes affect
+every key together. Key membership never broadens sender or recipient scope.
+Candidate lookup returns at most 15 peers per key and filters incompatible or
+not-yet-eligible events before that limit. Each member keeps its own coalescing
+deadline. For cross-record digests, use a shared `threadID` or omit it; different
+visual threads remain incompatible even when keys overlap.
+
+Keep the original canonical options on retries. Changing key preference order
+changes the idempotency fingerprint. Existing single-key fingerprints are
+preserved; switching an accepted request from `key` to `keys` requires a new
+notification identity.
 
 A summary retains fallback copy and produces this reference envelope:
 
@@ -175,6 +214,7 @@ A summary retains fallback copy and produces this reference envelope:
   "notificationID": "<leader UUIDv4>",
   "summary": {
     "version": 1,
+    "key": "project:42:comments",
     "events": [
       { "id": "<leader UUIDv4>", "event": "note.comment" },
       { "id": "<member UUIDv4>", "event": "note.comment" }
@@ -184,7 +224,9 @@ A summary retains fallback copy and produces this reference envelope:
 ```
 
 The app loads authorized state using these references and renders a bounded
-summary locally. APNW never formats domain text. A one-member digest uses its
+summary locally. `summary.key` identifies the selected group for the renderer;
+it is additive version-1 metadata, and older summaries may omit it. APNW never
+formats domain text. A one-member digest uses its
 ordinary event/data envelope. Summary expiration is the earliest member expiry.
 
 `threadID` groups visually and preserves individual notifications. Logical
@@ -244,6 +286,12 @@ installation so policy edits do not scan other installations' delivery history.
 The migration copies policies from active registrations; removed registrations
 without retained policy return disabled until their owner sets a policy.
 
+Schema 6 indexes digest memberships, backfills existing single-key events, and
+stores at most eight membership rows per digest event. Membership insertion is
+part of the publication transaction. These rows are pruned with their completed
+events and cleared on channel closure; event fingerprints and expiration stay
+unchanged during migration.
+
 The existing single recovery alarm chooses the earliest outbox, processing
 lease, queue recovery, quiet/coalescing due time, completed-event retention, or
 retirement-history deadline. Each recovery turn queues at most 100 batches;
@@ -264,7 +312,7 @@ for the old generation.
 Deploy APNW first, then typed AppServices clients and operator clients. Clients
 should feature-gate options/policy until this version is available, preserve
 existing notification opt-ins, and acknowledge desired policy before switching
-the visible-delivery owner. Roll back only to a schema-5-compatible Worker.
+the visible-delivery owner. Roll back only to a schema-6-compatible Worker.
 Disable new sender options at the caller to pause rollout without downgrading
 the storage schema. There are no new bindings or global device directories.
 
@@ -332,5 +380,7 @@ app authorization; automated server tests do not establish these outcomes):
   periods, token rotation, unregister/re-register, and device restart.
 - [ ] Compare grouped individual alerts with bounded summaries and latest-only
   updates; verify foreground consumption leaves another installation eligible.
+- [ ] Exercise record/project key overlaps, key preference, and the selected
+  summary key in the renderer; confirm each member appears only once per device.
 - [ ] Exercise the generic fallback, unavailable extension/protected storage,
   revoked record access, delivered-alert cleanup, and local reminder ownership.

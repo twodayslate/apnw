@@ -13,6 +13,19 @@ export interface Replacement {
   key: string;
   revision: number;
 }
+export const MAX_DIGEST_KEYS = 8;
+export type CoalescingOptions =
+  | {
+      mode: "latest";
+      key: string;
+      keys?: never;
+      windowSeconds: number;
+      revision: number;
+    }
+  | ({ mode: "digest"; windowSeconds: number; revision?: never } & (
+      | { key: string; keys?: never }
+      | { keys: string[]; key?: never }
+    ));
 export interface NotificationOptions {
   category?: string;
   interruptionLevel?: InterruptionLevel;
@@ -21,12 +34,7 @@ export interface NotificationOptions {
   threadID?: string;
   replacement?: Replacement;
   supersedes?: string[];
-  coalesce?: {
-    key: string;
-    mode: "latest" | "digest";
-    windowSeconds: number;
-    revision?: number;
-  };
+  coalesce?: CoalescingOptions;
   quietHoursHandling?: QuietHandling;
   transportPriority?: 5 | 10;
 }
@@ -187,7 +195,9 @@ export function requireOptions(
   if (v.replacement !== undefined) out.replacement = replacement(v.replacement);
   if (v.supersedes !== undefined) out.supersedes = ids(v.supersedes);
   if (v.coalesce !== undefined) {
-    const c = object(v.coalesce, ["key", "mode", "windowSeconds", "revision"]);
+    const c = object(v.coalesce, [
+      "key", "keys", "mode", "windowSeconds", "revision",
+    ]);
     if (
       (c.mode !== "latest" && c.mode !== "digest") ||
       typeof c.windowSeconds !== "number" ||
@@ -196,13 +206,39 @@ export function requireOptions(
       c.windowSeconds > 3600
     )
       invalid();
-    out.coalesce = {
-      key: opaque(c.key),
-      mode: c.mode,
-      windowSeconds: c.windowSeconds,
-    };
-    if (c.mode === "latest") out.coalesce.revision = revision(c.revision);
-    else if (c.revision !== undefined) invalid();
+    if (c.mode === "latest") {
+      if (c.keys !== undefined) invalid();
+      out.coalesce = {
+        key: opaque(c.key),
+        mode: "latest",
+        windowSeconds: c.windowSeconds,
+        revision: revision(c.revision),
+      };
+    } else {
+      if (
+        c.revision !== undefined ||
+        (c.key !== undefined) === (c.keys !== undefined)
+      )
+        invalid();
+      if (c.keys !== undefined) {
+        if (
+          !Array.isArray(c.keys) ||
+          c.keys.length < 1 ||
+          c.keys.length > MAX_DIGEST_KEYS
+        )
+          invalid();
+        out.coalesce = {
+          keys: [...new Set(c.keys.map(opaque))],
+          mode: "digest",
+          windowSeconds: c.windowSeconds,
+        };
+      } else {
+        // Preserve the canonical single-key representation for existing retries.
+        out.coalesce = {
+          key: opaque(c.key), mode: "digest", windowSeconds: c.windowSeconds,
+        };
+      }
+    }
   }
   if (v.quietHoursHandling !== undefined)
     out.quietHoursHandling = handling(v.quietHoursHandling);
@@ -280,6 +316,10 @@ export function requireCancellation(value: unknown): Cancellation {
 }
 export function requireRevision(value: unknown): number {
   return revision(value);
+}
+export function digestKeys(options: NotificationOptions): string[] {
+  const coalesce = options.coalesce;
+  return coalesce?.mode === "digest" ? coalesce.keys ?? [coalesce.key!] : [];
 }
 export function logicalKeys(
   options: NotificationOptions,

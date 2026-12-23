@@ -166,6 +166,7 @@ describe("Durable Object schemas", () => {
       const sql = state.storage.sql;
       sql.exec(`
         DROP INDEX deliveries_installation_status;
+        DROP TABLE notification_digest_keys;
         ALTER TABLE registration_generations DROP COLUMN installation_capability_digest;
         ALTER TABLE registration_generations DROP COLUMN delivery_policy;
         INSERT INTO registration_generations VALUES ('removed', 4, 2);
@@ -183,6 +184,27 @@ describe("Durable Object schemas", () => {
     expect(await channel.deliveryPolicy("active", "owner")).toEqual({ ok: true, revision: 2, policy });
     await channel.registerDevice("removed", "87654321", "owner");
     expect(await channel.deliveryPolicy("removed", "owner")).toMatchObject({ revision: 3, policy: { enabled: false } });
+    await channel.closeChannel("admin");
+  });
+
+  it("backfills legacy digest memberships from schema 5 without changing accepted options", async () => {
+    const channel = env.CHANNELS.get(env.CHANNELS.idFromName(`digest-migration:${crypto.randomUUID()}`));
+    await channel.provision("admin");
+    await channel.registerDevice("installation", "12345678", "owner");
+    const legacyID = crypto.randomUUID();
+    const options = { coalesce: { key: "record:1", mode: "digest" as const, windowSeconds: 60 } };
+    await channel.publish({ app: apps.chain_of_custody, appID: "chain_of_custody", event: "check.request", clientCreatedAt: Date.now(), fingerprint: "original", idempotencyKey: legacyID, options });
+    await channel.publish({ app: apps.chain_of_custody, appID: "chain_of_custody", event: "check.request", clientCreatedAt: Date.now(), fingerprint: "plain", idempotencyKey: crypto.randomUUID() });
+    const result = await runInDurableObject(channel, (_instance, state) => {
+      state.storage.sql.exec("DROP TABLE notification_digest_keys; UPDATE schema_metadata SET version = 5;");
+      applySchemaMigrations(state.storage, CHANNEL_SCHEMA_VERSION, CHANNEL_SCHEMA_MIGRATIONS);
+      return {
+        memberships: state.storage.sql.exec("SELECT * FROM notification_digest_keys").toArray(),
+        event: state.storage.sql.exec("SELECT notification_options, request_fingerprint FROM events WHERE idempotency_key = ?", legacyID).one(),
+        delivery: state.storage.sql.exec("SELECT status FROM event_deliveries WHERE idempotency_key = ?", legacyID).one(),
+      };
+    });
+    expect(result).toEqual({ memberships: [{ idempotency_key: legacyID, digest_key: "record:1" }], event: { notification_options: JSON.stringify(options), request_fingerprint: "original" }, delivery: { status: "pending" } });
     await channel.closeChannel("admin");
   });
 

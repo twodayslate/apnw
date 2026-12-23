@@ -6,6 +6,7 @@ import {
 } from "../apns/client";
 import {
   DEFAULT_POLICY,
+  digestKeys,
   LEVELS,
   logicalKeys,
   policyDecision,
@@ -896,6 +897,7 @@ export class ChannelObject extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM event_deliveries");
     sql.exec("DELETE FROM delivery_batches");
+    sql.exec("DELETE FROM notification_digest_keys");
     sql.exec("DELETE FROM events");
     sql.exec("DELETE FROM devices");
     sql.exec("DELETE FROM notification_controls");
@@ -1017,6 +1019,12 @@ export class ChannelObject extends DurableObject<Env> {
       JSON.stringify(options),
       expiresAt,
     );
+    for (const key of digestKeys(options))
+      sql.exec(
+        "INSERT INTO notification_digest_keys(idempotency_key, digest_key) VALUES (?, ?)",
+        input.idempotencyKey,
+        key,
+      );
     const installations = input.excludeInstallationID
       ? sql
           .exec<{
@@ -1197,7 +1205,10 @@ export class ChannelObject extends DurableObject<Env> {
     }
     const expirations = new Map([[eventID, row.expires_at]]);
     const references = [{ id: eventID, event: row.event_name }];
-    if (options.coalesce?.mode === "digest") {
+    let selectedDigestKey: string | undefined;
+    // A notification can join several groups, but one delivery row is claimed
+    // only once. Prefer the leader's first key with eligible compatible peers.
+    for (const key of digestKeys(options)) {
       const candidates = sql
         .exec<{
           idempotency_key: string;
@@ -1206,15 +1217,26 @@ export class ChannelObject extends DurableObject<Env> {
           expires_at: number;
           created_at: number;
         }>(
-          `SELECT d.idempotency_key, e.event_name, e.notification_options, e.expires_at, e.created_at FROM event_deliveries d JOIN events e USING(idempotency_key)
-         WHERE d.installation_id = ? AND d.token_version = ? AND d.idempotency_key <> ? AND d.status IN ('pending', 'transient')
-         AND COALESCE(e.sender_subject, '') = ? AND json_extract(e.notification_options, '$.coalesce.mode') = 'digest'
-         AND json_extract(e.notification_options, '$.coalesce.key') = ? ORDER BY e.created_at, e.idempotency_key LIMIT 15`,
+          `SELECT d.idempotency_key, e.event_name, e.notification_options, e.expires_at, e.created_at
+         FROM notification_digest_keys k JOIN events e USING(idempotency_key)
+         JOIN event_deliveries d USING(idempotency_key) JOIN events leader ON leader.idempotency_key = ?
+         WHERE k.digest_key = ? AND d.installation_id = ? AND d.token_version = ?
+         AND d.idempotency_key <> leader.idempotency_key AND d.status IN ('pending', 'transient')
+         AND COALESCE(e.sender_subject, '') = COALESCE(leader.sender_subject, '')
+         AND e.expires_at > ? AND e.created_at + json_extract(e.notification_options, '$.coalesce.windowSeconds') * 1000 <= ?
+         AND json_extract(e.notification_options, '$.category') IS json_extract(leader.notification_options, '$.category')
+         AND json_extract(e.notification_options, '$.threadID') IS json_extract(leader.notification_options, '$.threadID')
+         AND json_extract(e.notification_options, '$.interruptionLevel') IS json_extract(leader.notification_options, '$.interruptionLevel')
+         AND json_extract(e.notification_options, '$.sound') IS json_extract(leader.notification_options, '$.sound')
+         AND json_extract(e.notification_options, '$.quietHoursHandling') IS json_extract(leader.notification_options, '$.quietHoursHandling')
+         AND json_extract(e.notification_options, '$.transportPriority') IS json_extract(leader.notification_options, '$.transportPriority')
+         ORDER BY e.created_at, e.idempotency_key LIMIT 15`,
+          eventID,
+          key,
           installationID,
           row.token_version,
-          eventID,
-          row.sender_subject ?? "",
-          options.coalesce.key,
+          now,
+          now,
         )
         .toArray();
       const grouping = (o: NotificationOptions) =>
@@ -1246,6 +1268,10 @@ export class ChannelObject extends DurableObject<Env> {
         });
         expirations.set(candidate.idempotency_key, candidate.expires_at);
       }
+      if (references.length > 1) {
+        selectedDigestKey = key;
+        break;
+      }
     }
     const effective = { ...configured, interruptionLevel: decision.level };
     if (decision.level !== "critical" && typeof effective.sound === "object")
@@ -1261,7 +1287,13 @@ export class ChannelObject extends DurableObject<Env> {
           {
             notificationID: eventID,
             ...(references.length > 1
-              ? { summary: { version: 1 as const, events: references } }
+              ? {
+                  summary: {
+                    version: 1 as const,
+                    key: selectedDigestKey,
+                    events: references,
+                  },
+                }
               : {}),
           },
         );
@@ -1962,6 +1994,13 @@ export class ChannelObject extends DurableObject<Env> {
     );
     sql.exec(
       `DELETE FROM delivery_batches WHERE idempotency_key IN (
+        SELECT idempotency_key FROM events
+        WHERE created_at <= ? AND state = 'completed'
+      )`,
+      cutoff,
+    );
+    sql.exec(
+      `DELETE FROM notification_digest_keys WHERE idempotency_key IN (
         SELECT idempotency_key FROM events
         WHERE created_at <= ? AND state = 'completed'
       )`,

@@ -305,6 +305,119 @@ describe("durable notification lifecycle", () => {
       f.headers[3]?.get("apns-collapse-id"),
     );
   });
+  it("prefers the leader's first eligible key and delivers overlapping members once", async () => {
+    const f = await fixture();
+    const first = await f.publish({ coalesce: { keys: ["record:1", "project:42"], mode: "digest", windowSeconds: 60 } });
+    const specific = await f.publish({ coalesce: { key: "record:1", mode: "digest", windowSeconds: 60 } });
+    const broad = await f.publish({ coalesce: { keys: ["record:2", "project:42"], mode: "digest", windowSeconds: 60 } });
+    const project = await f.publish({ coalesce: { key: "project:42", mode: "digest", windowSeconds: 60 } });
+    f.advance(61000);
+    for (const id of [first, broad, specific, project, first, broad])
+      await f.stub.deliverBatch(id, 0, app);
+    expect(f.payloads).toHaveLength(2);
+    expect(f.payloads.map((p) => p.apnw.summary?.key)).toEqual(["record:1", "project:42"]);
+    expect(f.payloads.flatMap((p) => p.apnw.summary!.events.map((ref) => ref.id)).sort()).toEqual([first, specific, broad, project].sort());
+  });
+  it("falls back to a shared project key across different record keys", async () => {
+    const f = await fixture();
+    const first = await f.publish({ coalesce: { keys: ["record:1", "project:42"], mode: "digest", windowSeconds: 60 } });
+    const second = await f.publish({ coalesce: { keys: ["record:2", "project:42"], mode: "digest", windowSeconds: 60 } });
+    f.advance(61000);
+    await Promise.all([first, second].map((id) => f.stub.deliverBatch(id, 0, app)));
+    expect(f.payloads).toHaveLength(1);
+    expect(f.payloads[0]?.apnw.summary?.key).toBe("project:42");
+    expect(f.payloads[0]?.apnw.summary?.events.map((ref) => ref.id).sort()).toEqual([first, second].sort());
+  });
+  it("does not merge unrelated groups through a bridging event", async () => {
+    const f = await fixture();
+    const first = await f.publish({ coalesce: { key: "a", mode: "digest", windowSeconds: 60 } });
+    const bridge = await f.publish({ coalesce: { keys: ["a", "b"], mode: "digest", windowSeconds: 60 } });
+    const last = await f.publish({ coalesce: { key: "b", mode: "digest", windowSeconds: 60 } });
+    f.advance(61000);
+    await Promise.all([first, bridge, last].map((id) => f.stub.deliverBatch(id, 0, app)));
+    expect(f.payloads).toHaveLength(2);
+    expect(f.payloads[0]?.apnw.summary?.key).toBe("a");
+    expect(f.payloads[0]?.apnw.summary?.events.map((ref) => ref.id).sort()).toEqual([first, bridge].sort());
+    expect(f.payloads[1]?.apnw.notificationID).toBe(last);
+    expect(f.payloads[1]?.apnw.summary).toBeUndefined();
+  });
+  it("filters incompatible members before the bounded candidate limit", async () => {
+    const f = await fixture();
+    const first = await f.publish({ category: "checks", coalesce: { keys: ["record", "project"], mode: "digest", windowSeconds: 60 } });
+    for (let i = 0; i < 16; i++) {
+      f.advance(1);
+      await f.publish({ category: "comments", coalesce: { key: "record", mode: "digest", windowSeconds: 60 } });
+    }
+    f.advance(1);
+    const compatible = await f.publish({ category: "checks", coalesce: { key: "record", mode: "digest", windowSeconds: 60 } });
+    await f.publish({ category: "checks", coalesce: { key: "project", mode: "digest", windowSeconds: 60 } });
+    f.advance(61000);
+    await f.stub.deliverBatch(first, 0, app);
+    expect(f.payloads[0]?.apnw.summary?.key).toBe("record");
+    expect(f.payloads[0]?.apnw.summary?.events.map((ref) => ref.id).sort()).toEqual([first, compatible].sort());
+  });
+  it("applies cancellation, consumption, expiry, and quiet hours to every membership", async () => {
+    const f = await fixture(2);
+    await f.setPolicy({ quietHours: overnight }, 0);
+    await f.setPolicy({ quietHours: overnight }, 1);
+    const options: NotificationOptions = { expiresAt: fixtureExpiry, coalesce: { keys: ["a", "b"], mode: "digest", windowSeconds: 60 } };
+    const first = await f.publish(options);
+    const peer = await f.publish({ expiresAt: fixtureExpiry, coalesce: { key: "b", mode: "digest", windowSeconds: 60 } });
+    const cancelled = await f.publish(options);
+    const expired = await f.publish({ ...options, expiresAt: new Date(f.now() + 30000).toISOString() });
+    expect(await f.stub.deliverBatch(first, 0, app)).toMatchObject({ held: true });
+    await f.stub.cancelNotifications({ appID, controlID: crypto.randomUUID(), fingerprint: "consume", cancellation: { ids: [first] }, installationID: f.installations[0]!, installationDigest: f.digest });
+    await f.cancel({ ids: [cancelled] });
+    f.advance(10 * 3600000);
+    for (const id of [first, peer, cancelled, expired]) await f.stub.deliverBatch(id, 0, app);
+    expect(f.payloads).toHaveLength(2);
+    const references = f.payloads.flatMap((p) => p.apnw.summary?.events.map((ref) => ref.id) ?? [p.apnw.notificationID!]);
+    expect(references.filter((id) => id === first)).toHaveLength(1);
+    expect(references.filter((id) => id === peer)).toHaveLength(2);
+    expect(references).not.toContain(cancelled);
+    expect(references).not.toContain(expired);
+    expect(f.payloads.find((p) => p.apnw.summary)?.apnw.summary?.key).toBe("b");
+  });
+  it("keeps multi-key digests isolated by inbox sender", async () => {
+    const f = await fixture(1, true);
+    const options: NotificationOptions = { coalesce: { keys: ["record", "project"], mode: "digest", windowSeconds: 60 } };
+    const first = await f.publish(options);
+    const otherSender = await f.publish(options, crypto.randomUUID(), "operator-2");
+    const peer = await f.publish({ coalesce: { key: "project", mode: "digest", windowSeconds: 60 } });
+    f.advance(61000);
+    for (const id of [first, peer, otherSender]) await f.stub.deliverBatch(id, 0, app);
+    expect(f.payloads).toHaveLength(2);
+    expect(f.payloads[0]?.apnw.summary?.events.map((ref) => ref.id).sort()).toEqual([first, peer].sort());
+    expect(f.payloads[1]?.apnw.notificationID).toBe(otherSender);
+    expect(f.payloads[1]?.apnw.summary).toBeUndefined();
+  });
+  it("retries transient overlapping groups without duplicating accepted members", async () => {
+    const f = await fixture();
+    const first = await f.publish({ coalesce: { key: "a", mode: "digest", windowSeconds: 60 } });
+    const bridge = await f.publish({ coalesce: { keys: ["a", "b"], mode: "digest", windowSeconds: 60 } });
+    const last = await f.publish({ coalesce: { key: "b", mode: "digest", windowSeconds: 60 } });
+    f.advance(61000);
+    f.fetcher.mockImplementationOnce(async (_input, init) => {
+      f.payloads.push(JSON.parse(String(init?.body)));
+      return Response.json({ reason: "ServiceUnavailable" }, { status: 503 });
+    });
+    expect(await f.stub.deliverBatch(first, 0, app)).toMatchObject({ retryable: true });
+    for (const id of [first, bridge, last, first, bridge, last]) await f.stub.deliverBatch(id, 0, app);
+    expect(f.payloads).toHaveLength(3);
+    expect(f.payloads.slice(1).flatMap((p) => p.apnw.summary?.events.map((ref) => ref.id) ?? [p.apnw.notificationID!]).sort()).toEqual([first, bridge, last].sort());
+  });
+  it("prunes digest memberships with completed events and clears them on close", async () => {
+    const f = await fixture();
+    const options: NotificationOptions = { coalesce: { keys: ["record", "project"], mode: "digest", windowSeconds: 60 } };
+    const ids = [await f.publish(options), await f.publish(options)];
+    f.advance(61000);
+    for (const id of ids) await f.stub.deliverBatch(id, 0, app);
+    f.advance(8 * 86400000);
+    await f.publish({ coalesce: { key: "fresh", mode: "digest", windowSeconds: 60 } });
+    expect(await runInDurableObject(f.stub, (_instance, state) => state.storage.sql.exec("SELECT digest_key FROM notification_digest_keys").toArray())).toEqual([{ digest_key: "fresh" }]);
+    await f.stub.closeChannel("a".repeat(64));
+    expect(await runInDurableObject(f.stub, (_instance, state) => state.storage.sql.exec("SELECT COUNT(*) AS count FROM notification_digest_keys").one())).toEqual({ count: 0 });
+  });
   it("uses revision ordering for latest-only coalescing and a separate visual thread", async () => {
     const f = await fixture();
     const old = await f.publish({
@@ -643,6 +756,22 @@ describe("durable notification lifecycle", () => {
 });
 
 describe("notification HTTP contract", () => {
+  it("canonicalizes duplicate digest keys and binds their preference order into idempotency", async () => {
+    const f = await fixture();
+    const id = crypto.randomUUID();
+    const send = (keys: string[], key = id) => worker.fetch(new Request(`https://test/v1/apps/${appID}/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${f.capability}`, "content-type": "application/json", "idempotency-key": key, "event-created-at": new Date(f.now()).toISOString() },
+      body: JSON.stringify({ event: "check.request", options: { coalesce: { keys, mode: "digest", windowSeconds: 60 } } }),
+    }), env);
+    expect((await send(["record", "project", "record"])).status).toBe(202);
+    expect((await send(["record", "project"])).status).toBe(202);
+    expect((await send(["project", "record"])).status).toBe(409);
+    expect((await send(["record", "other"])).status).toBe(409);
+    expect((await send([], crypto.randomUUID())).status).toBe(400);
+    expect(await runInDurableObject(f.stub, (_instance, state) => state.storage.sql.exec("SELECT digest_key FROM notification_digest_keys ORDER BY digest_key").toArray())).toEqual([{ digest_key: "project" }, { digest_key: "record" }]);
+    expect(f.fetcher).not.toHaveBeenCalled();
+  });
   it.each([
     { count: 1, inbox: false },
     { count: 21, inbox: false },

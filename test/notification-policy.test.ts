@@ -3,6 +3,8 @@ import { apps, type AppConfig } from "../src/apps";
 import { buildPayload } from "../src/apns/payload";
 import {
   DEFAULT_POLICY,
+  digestKeys,
+  MAX_DIGEST_KEYS,
   policyDecision,
   quietEnd,
   requireOptions,
@@ -50,6 +52,32 @@ describe("civil quiet-hour boundaries", () => {
 });
 
 describe("notification validation and recipient authority", () => {
+  it("preserves digest key preference order and the legacy canonical representation", () => {
+    const multiple = requireOptions({
+      coalesce: { keys: ["record:1", "project:42", "record:1"], mode: "digest", windowSeconds: 60 },
+    }, capable);
+    expect(digestKeys(multiple)).toEqual(["record:1", "project:42"]);
+    expect(multiple.coalesce).toEqual({ keys: ["record:1", "project:42"], mode: "digest", windowSeconds: 60 });
+    const legacy = requireOptions({ coalesce: { windowSeconds: 60, mode: "digest", key: "record:1" } }, capable);
+    expect(JSON.stringify(legacy)).toBe('{"coalesce":{"key":"record:1","mode":"digest","windowSeconds":60}}');
+    expect(digestKeys(legacy)).toEqual(["record:1"]);
+    expect(digestKeys(requireOptions({ coalesce: { key: "state", mode: "latest", windowSeconds: 60, revision: 2 } }, capable))).toEqual([]);
+  });
+  it.each([
+    { keys: [] },
+    { keys: Array.from({ length: MAX_DIGEST_KEYS + 1 }, (_, i) => `key:${i}`) },
+    { keys: "record:1" },
+    { keys: [null] },
+    { keys: ["invalid key"] },
+    { keys: ["x".repeat(65)] },
+    { key: "record:1", keys: ["project:42"] },
+    { keys: ["record:1"], revision: 1 },
+    { keys: ["record:1"], mode: "latest", revision: 1 },
+    { key: "record:1", keys: ["project:42"], mode: "latest", revision: 1 },
+    {},
+  ])("rejects invalid or ambiguous digest membership: %j", (fields) => {
+    expect(() => requireOptions({ coalesce: { mode: "digest", windowSeconds: 60, ...fields } }, capable)).toThrow();
+  });
   it.each(["passive", "active", "time-sensitive", "critical"] as const)(
     "constructs %s without changing transport priority",
     (level) => {

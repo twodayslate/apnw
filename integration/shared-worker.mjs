@@ -29,6 +29,7 @@ await build({
       restart() { this.ctx.abort("test restart"); }
       setClock(now) { Date.now = () => now; }
       deliveryState() { return this.ctx.storage.sql.exec("SELECT status, next_due_at FROM event_deliveries ORDER BY idempotency_key").toArray(); }
+      digestMemberships() { return this.ctx.storage.sql.exec("SELECT idempotency_key, digest_key FROM notification_digest_keys ORDER BY idempotency_key, digest_key").toArray(); }
       failNextPublish() { this.ctx.storage.sql.exec("CREATE TRIGGER reject_delivery BEFORE INSERT ON event_deliveries BEGIN SELECT RAISE(ABORT, 'injected failure'); END"); }
       allowPublish() { this.ctx.storage.sql.exec("DROP TRIGGER reject_delivery"); }
     }
@@ -458,6 +459,39 @@ test("an unavailable binding returns 503 before APNW provisions a channel", asyn
   }, { binding: null });
 });
 
+
+test("overlapping digest membership survives transaction rollback and actual object restart", async () => {
+  await withWorkers(async (mf, f) => {
+    const ns = await mf.getDurableObjectNamespace("CHANNELS", "apnw");
+    const id = ns.idFromName("multi-key-digest-restart");
+    let stub = ns.get(id);
+    const now = Date.UTC(new Date().getUTCFullYear() + 1, 11, 23, 4);
+    await stub.setClock(now);
+    await stub.provision("admin");
+    await stub.registerDevice("installation", "12345678", "owner");
+    const app = { bundleID: appleAppId, notificationFallback: { title: "Update", body: "You have a new update." } };
+    const input = (eventID, keys) => ({ app, appID: appId, clientCreatedAt: now, event: "check.request", fingerprint: eventID, idempotencyKey: eventID, options: { coalesce: { keys, mode: "digest", windowSeconds: 60 } } });
+    const first = crypto.randomUUID(), second = crypto.randomUUID(), failed = crypto.randomUUID();
+    await stub.publish(input(first, ["record:1", "project:42"]));
+    await stub.publish(input(second, ["record:2", "project:42"]));
+    await stub.failNextPublish();
+    await assert.rejects(() => stub.publish(input(failed, ["record:3", "project:42"])), /injected failure/);
+    await stub.allowPublish();
+    assert.equal((await stub.digestMemberships()).length, 4);
+    assert.equal((await stub.deliverBatch(first, 0, app)).held, true);
+    await assert.rejects(() => stub.restart(), /test restart/);
+    stub = ns.get(id);
+    await stub.setClock(now + 61000);
+    assert.equal((await stub.digestMemberships()).length, 4);
+    await stub.deliverBatch(first, 0, app);
+    await stub.deliverBatch(second, 0, app);
+    assert.equal(f.pushRequests.length, 1);
+    assert.equal(f.pushRequests[0].body.apnw.summary.key, "project:42");
+    assert.deepEqual(f.pushRequests[0].body.apnw.summary.events.map(ref => ref.id).sort(), [first, second].sort());
+    assert.deepEqual((await stub.deliveryState()).map(row => row.status), ["accepted", "accepted"]);
+    await stub.closeChannel("admin");
+  });
+});
 
 test("acknowledged recipient policy survives unregistration and actual object restart", async () => {
   await withWorkers(async (mf, f) => {

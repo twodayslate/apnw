@@ -2,7 +2,7 @@ import type { SchemaMigration } from "../storage/schema";
 
 // Increment this value for each shipped schema and append the sequential
 // migration to CHANNEL_SCHEMA_MIGRATIONS.
-export const CHANNEL_SCHEMA_VERSION = 5;
+export const CHANNEL_SCHEMA_VERSION = 6;
 
 export const CHANNEL_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
@@ -68,6 +68,22 @@ export const CHANNEL_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       FROM devices WHERE registration_generations.installation_id = devices.installation_id;
       CREATE INDEX IF NOT EXISTS deliveries_installation_status
         ON event_deliveries(installation_id, status, idempotency_key);
+    `,
+  },
+  {
+    fromVersion: 5,
+    toVersion: 6,
+    statements: `
+      CREATE TABLE notification_digest_keys (
+        idempotency_key TEXT NOT NULL, digest_key TEXT NOT NULL,
+        PRIMARY KEY(idempotency_key, digest_key)
+      );
+      CREATE INDEX digest_keys_lookup ON notification_digest_keys(digest_key, idempotency_key);
+      INSERT OR IGNORE INTO notification_digest_keys
+        SELECT e.idempotency_key, k.value FROM events e, json_each(COALESCE(
+          json_extract(e.notification_options, '$.coalesce.keys'),
+          json_array(json_extract(e.notification_options, '$.coalesce.key'))
+        )) k WHERE json_extract(e.notification_options, '$.coalesce.mode') = 'digest' AND k.value IS NOT NULL;
     `,
   },
 ];
@@ -173,6 +189,13 @@ export const CHANNEL_SCHEMA = `
   CREATE INDEX IF NOT EXISTS deliveries_due ON event_deliveries(next_due_at);
   CREATE INDEX IF NOT EXISTS deliveries_installation_status
     ON event_deliveries(installation_id, status, idempotency_key);
+
+  CREATE TABLE IF NOT EXISTS notification_digest_keys (
+    idempotency_key TEXT NOT NULL, digest_key TEXT NOT NULL,
+    PRIMARY KEY(idempotency_key, digest_key)
+  );
+  CREATE INDEX IF NOT EXISTS digest_keys_lookup
+    ON notification_digest_keys(digest_key, idempotency_key);
 
   CREATE TABLE IF NOT EXISTS channel_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

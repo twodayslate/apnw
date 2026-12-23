@@ -19,7 +19,7 @@ export interface ApnsPayload {
     event: string;
     data: JsonObject;
     notificationID?: string;
-    summary?: { version: 1; events: { id: string; event: string }[] };
+    summary?: { version: 1; key?: string; events: { id: string; event: string }[] };
   };
 }
 
@@ -30,7 +30,7 @@ export function buildPayload(
   options: NotificationOptions = {},
   identity?: {
     notificationID: string;
-    summary?: { version: 1; events: { id: string; event: string }[] };
+    summary?: ApnsPayload["apnw"]["summary"];
   },
 ): ApnsPayload {
   const payload: ApnsPayload = {
