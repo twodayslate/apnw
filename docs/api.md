@@ -244,11 +244,13 @@ the values without interpreting their schema:
       "title": "<app fallback title>",
       "body": "<app fallback body>"
     },
+    "interruption-level": "active",
     "sound": "default",
     "mutable-content": 1
   },
   "apnw": {
     "version": 1,
+    "notificationID": "<publish idempotency UUID>",
     "event": "check.response",
     "data": {
       "event_id": "7E6A9D8C-...",
@@ -265,7 +267,7 @@ plaintext. A Notification Service Extension can use the envelope to construct
 the final notification locally.
 
 The timestamp must be no more than five minutes in the future or 72 hours in
-the past. The same idempotency key, exact timestamp, event, canonical data, and
+the past. The same idempotency key, exact timestamp, event, canonical data, options, and
 exclusion must be reused for retries; any mismatch returns `409`. JSON object
 key order does not affect the canonical data digest.
 
@@ -284,6 +286,15 @@ Queue. Responses disclose no target or delivery counts:
 Direct responses use `200`; queued or transiently deferred responses use `202`.
 The server retains the canonical request digest and terminal state for seven
 days. Clients must stop retrying after 72 hours.
+
+## Notification delivery options and controls
+
+Publishes now accept an optional typed `options` object. Owner-authenticated
+`device/policy` read/update, `events/cancel`, and `events/consume` operations
+support recipient preferences and pending-alert reconciliation. See the
+[notification delivery contract](notification-delivery.md) for complete fields,
+revision ordering, quiet-hour/DST semantics, scopes, backward-compatible defaults,
+summary envelope, expiration, retention, SDK coordination, and device validation.
 
 ## Close
 

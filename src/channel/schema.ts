@@ -2,7 +2,7 @@ import type { SchemaMigration } from "../storage/schema";
 
 // Increment this value for each shipped schema and append the sequential
 // migration to CHANNEL_SCHEMA_MIGRATIONS.
-export const CHANNEL_SCHEMA_VERSION = 3;
+export const CHANNEL_SCHEMA_VERSION = 4;
 
 export const CHANNEL_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
@@ -24,6 +24,37 @@ export const CHANNEL_SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       );
       ALTER TABLE events ADD COLUMN sender_subject TEXT;
     `,
+  },
+  {
+    fromVersion: 3,
+    toVersion: 4,
+    statements: `
+      ALTER TABLE devices ADD COLUMN delivery_policy TEXT NOT NULL DEFAULT '{}';
+      ALTER TABLE devices ADD COLUMN policy_revision INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE events ADD COLUMN notification_options TEXT NOT NULL DEFAULT '{}';
+      ALTER TABLE events ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+      UPDATE events SET expires_at = created_at + 3600000;
+      ALTER TABLE event_deliveries ADD COLUMN next_due_at INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE delivery_batches ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;
+
+  CREATE TABLE IF NOT EXISTS registration_generations (
+    installation_id TEXT PRIMARY KEY, last_token_version INTEGER NOT NULL,
+    last_policy_revision INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS notification_controls (
+    control_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS notification_retirements (
+    scope TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+    revision INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY(scope, kind, target)
+  );
+  CREATE INDEX IF NOT EXISTS deliveries_due ON event_deliveries(next_due_at);
+
+      INSERT OR IGNORE INTO registration_generations SELECT installation_id, token_version, policy_revision FROM devices;
+      INSERT INTO registration_generations SELECT installation_id, last_token_version, 0 FROM private_inbox WHERE 1
+        ON CONFLICT(installation_id) DO UPDATE SET last_token_version = MAX(last_token_version, excluded.last_token_version);
+`,
   },
 ];
 
@@ -48,6 +79,8 @@ export const CHANNEL_SCHEMA = `
     installation_id TEXT PRIMARY KEY,
     installation_capability_digest TEXT NOT NULL,
     device_token TEXT NOT NULL UNIQUE,
+    delivery_policy TEXT NOT NULL DEFAULT '{}',
+    policy_revision INTEGER NOT NULL DEFAULT 0,
     token_version INTEGER NOT NULL,
     token_registered_at INTEGER NOT NULL,
     suspect_count INTEGER NOT NULL DEFAULT 0,
@@ -62,6 +95,8 @@ export const CHANNEL_SCHEMA = `
     request_fingerprint TEXT NOT NULL,
     event_name TEXT NOT NULL,
     event_data TEXT NOT NULL,
+    notification_options TEXT NOT NULL DEFAULT '{}',
+    expires_at INTEGER NOT NULL DEFAULT 0,
     sender_subject TEXT,
     client_created_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
@@ -86,6 +121,7 @@ export const CHANNEL_SCHEMA = `
     status TEXT NOT NULL CHECK (
       status IN ('pending', 'attempting', 'accepted', 'permanent', 'transient', 'unknown')
     ),
+    next_due_at INTEGER NOT NULL DEFAULT 0,
     attempt_count INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (idempotency_key, installation_id)
@@ -100,10 +136,26 @@ export const CHANNEL_SCHEMA = `
     state TEXT NOT NULL CHECK (
       state IN ('pending', 'enqueued', 'processing', 'completed')
     ),
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (idempotency_key, batch_id)
   );
+
+
+  CREATE TABLE IF NOT EXISTS registration_generations (
+    installation_id TEXT PRIMARY KEY, last_token_version INTEGER NOT NULL,
+    last_policy_revision INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS notification_controls (
+    control_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS notification_retirements (
+    scope TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+    revision INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY(scope, kind, target)
+  );
+  CREATE INDEX IF NOT EXISTS deliveries_due ON event_deliveries(next_due_at);
 
   CREATE TABLE IF NOT EXISTS channel_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

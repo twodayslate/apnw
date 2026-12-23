@@ -1,3 +1,4 @@
+import { removeDeliveryPolicySchema } from "./schema-fixture";
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { apps } from "../src/apps";
@@ -43,7 +44,7 @@ describe("Durable Object schemas", () => {
           .one().version,
     );
 
-    expect(channelVersion).toBe(3);
+    expect(channelVersion).toBe(CHANNEL_SCHEMA_VERSION);
     expect(provisioningVersion).toBe(2);
   });
 
@@ -120,6 +121,7 @@ describe("Durable Object schemas", () => {
     });
     await runInDurableObject(channel, (_instance, state) => {
       const sql = state.storage.sql;
+      removeDeliveryPolicySchema(sql);
       sql.exec("DROP TABLE private_inbox");
       sql.exec("ALTER TABLE events DROP COLUMN sender_subject");
       sql.exec("UPDATE schema_metadata SET version = 2 WHERE singleton = 1");
@@ -129,7 +131,7 @@ describe("Durable Object schemas", () => {
         CHANNEL_SCHEMA_MIGRATIONS,
       );
       expect(sql.exec("SELECT version FROM schema_metadata").one()).toEqual({
-        version: 3,
+        version: CHANNEL_SCHEMA_VERSION,
       });
       expect(
         sql
@@ -182,10 +184,10 @@ describe("Durable Object schemas", () => {
     await channel.provision("c".repeat(64));
 
     const result = await runInDurableObject(channel, (_instance, state) => {
-      applySchemaMigrations(state.storage, 4, [
+      applySchemaMigrations(state.storage, 5, [
         {
-          fromVersion: 3,
-          toVersion: 4,
+          fromVersion: 4,
+          toVersion: 5,
           statements:
             "CREATE TABLE migration_probe(value TEXT NOT NULL); INSERT INTO migration_probe(value) VALUES ('applied');",
         },
@@ -202,7 +204,7 @@ describe("Durable Object schemas", () => {
       };
     });
 
-    expect(result).toEqual({ probe: "applied", version: 4 });
+    expect(result).toEqual({ probe: "applied", version: 5 });
   });
 
   it("rolls back schema statements when a future migration fails", async () => {
@@ -213,10 +215,10 @@ describe("Durable Object schemas", () => {
 
     const result = await runInDurableObject(channel, (_instance, state) => {
       expect(() =>
-        applySchemaMigrations(state.storage, 4, [
+        applySchemaMigrations(state.storage, 5, [
           {
-            fromVersion: 3,
-            toVersion: 4,
+            fromVersion: 4,
+            toVersion: 5,
             statements:
               "CREATE TABLE migration_probe(value TEXT NOT NULL); INSERT INTO table_that_does_not_exist(value) VALUES ('fail');",
           },
@@ -237,6 +239,6 @@ describe("Durable Object schemas", () => {
       };
     });
 
-    expect(result).toEqual({ probeTables: 0, version: 3 });
+    expect(result).toEqual({ probeTables: 0, version: 4 });
   });
 });

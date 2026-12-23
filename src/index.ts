@@ -1,4 +1,10 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import {
+  requireOptions,
+  requirePolicy,
+  requireRevision,
+  requireCancellation,
+} from "./notification";
 import { inboxBindingDigest } from "./inbox";
 import { ProvisioningObject } from "./appattest/ProvisioningObject";
 import { callShared } from "./appattest/shared";
@@ -143,8 +149,10 @@ async function processQueueMessage(
           ? "delivery_near_dlq"
           : result.retryable
             ? "delivery_retry"
-            : "delivered",
-      httpStatus: result.retryable ? 503 : 200,
+            : result.held
+              ? "delivery_held"
+              : "delivered",
+      httpStatus: result.retryable ? 503 : result.held ? 202 : 200,
       ...(result.event ? { event: result.event } : {}),
       acceptedCount: result.accepted,
       failedCount: result.failed,
@@ -206,7 +214,7 @@ async function route(
   }
 
   const match = url.pathname.match(
-    /^\/v1\/apps\/([a-z0-9_]+)\/(app-attest\/challenge|app-attest\/keys|channel|inbox|device|events)$/,
+    /^\/v1\/apps\/([a-z0-9_]+)\/(app-attest\/challenge|app-attest\/keys|channel|inbox|device|device\/policy|events|events\/cancel|events\/consume)$/,
   );
   if (!match) throw new HttpError(404, "not_found", "Not found");
   const appID = match[1] ?? "";
@@ -422,6 +430,83 @@ async function route(
     );
   }
 
+  if (
+    resource === "device/policy" &&
+    (request.method === "PUT" || request.method === "POST")
+  ) {
+    context.operation = "register";
+    const digest = await capabilityDigest(
+      "installation",
+      appID,
+      readInstallationCapability(request),
+    );
+    const body = await readJsonObject(
+      request,
+      request.method === "PUT"
+        ? ["installationID", "expectedRevision", "policy"]
+        : ["installationID"],
+    );
+    const installationID = requireInstallationID(
+      String(body.installationID ?? ""),
+    );
+    const result =
+      request.method === "PUT"
+        ? await channel.stub.updateDeliveryPolicy(
+            installationID,
+            digest,
+            requireRevision(body.expectedRevision),
+            requirePolicy(body.policy),
+          )
+        : await channel.stub.deliveryPolicy(installationID, digest);
+    return result.ok
+      ? ok(
+          {
+            revision: result.revision,
+            ...("policy" in result ? { policy: result.policy } : {}),
+          },
+          { outcome: "accepted", httpStatus: 200 },
+        )
+      : mutationFailure(result);
+  }
+
+  if (
+    (resource === "events/cancel" || resource === "events/consume") &&
+    request.method === "POST"
+  ) {
+    context.operation = "publish";
+    const consume = resource === "events/consume";
+    const body = await readJsonObject(
+      request,
+      consume ? ["installationID", "ids"] : ["ids", "replacement"],
+    );
+    const cancellation = requireCancellation(
+      consume ? { ids: body.ids } : body,
+    );
+    const controlID = requireIdempotencyKey(request);
+    const createdAt = requireEventCreatedAt(request);
+    const result = await channel.stub.cancelNotifications({
+      appID,
+      controlID,
+      cancellation,
+      fingerprint: JSON.stringify([createdAt, cancellation]),
+      ...(consume
+        ? {
+            installationID: requireInstallationID(
+              String(body.installationID ?? ""),
+            ),
+            installationDigest: await capabilityDigest(
+              "installation",
+              appID,
+              readInstallationCapability(request),
+            ),
+          }
+        : {}),
+    });
+    return result.ok
+      ? ok({ accepted: true }, { outcome: "accepted", httpStatus: 200 })
+      : mutationFailure(result);
+  }
+
   if (resource === "device" && request.method === "PUT") {
     context.operation = "register";
     const installationDigest = await capabilityDigest(
@@ -487,6 +572,7 @@ async function route(
       "event",
       "data",
       "excludeInstallationID",
+      "options",
     ]);
     const event = requireEventName(body.event);
     const { data, dataJSON } = requireEventData(body.data);
@@ -501,18 +587,21 @@ async function route(
           readInstallationCapability(request),
         )
       : undefined;
-    buildPayload(app, event, data);
+    const options = requireOptions(body.options, app);
+    buildPayload(app, event, data, options, { notificationID: idempotencyKey });
     const fingerprint = await requestFingerprint(
       event,
       dataJSON,
       clientCreatedAt,
       excludeInstallationID,
+      JSON.stringify(options),
     );
     const result = await channel.stub.publish({
       app,
       appID,
       clientCreatedAt,
       dataJSON,
+      options,
       event,
       ...(excludeInstallationID ? { excludeInstallationID } : {}),
       ...(excludeInstallationCapabilityDigest
@@ -586,7 +675,9 @@ async function finishPublication(
   }
 
   const responseState =
-    deliveryDetails && !deliveryDetails.retryable ? "completed" : result.state;
+    deliveryDetails && !deliveryDetails.retryable && !deliveryDetails.held
+      ? "completed"
+      : result.state;
   const responseStatus =
     result.mode === "queued" ||
     deliveryDetails?.retryable ||
@@ -596,7 +687,10 @@ async function finishPublication(
   return ok(
     {
       eventID: result.eventID,
-      deliveryMode: deliveryDetails?.retryable ? "queued" : result.mode,
+      deliveryMode:
+        deliveryDetails?.retryable || deliveryDetails?.held
+          ? "queued"
+          : result.mode,
       state: responseState,
     },
     {
@@ -932,6 +1026,7 @@ async function requestFingerprint(
   dataJSON: string,
   clientCreatedAt: number,
   excludeInstallationID?: string,
+  optionsJSON?: string,
 ): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
@@ -941,6 +1036,7 @@ async function requestFingerprint(
         dataJSON,
         clientCreatedAt,
         excludeInstallationID ?? null,
+        ...(optionsJSON && optionsJSON !== "{}" ? [optionsJSON] : []),
       ]),
     ),
   );
@@ -1091,11 +1187,87 @@ export class NotificationSender extends WorkerEntrypoint<Env> {
       throw new Error("Service unavailable");
     return {
       environment: this.env.APNS_ENVIRONMENT,
-      apps: Object.entries(apps).map(([appID, app]) => ({
-        appID,
-        title: app.notificationFallback.title,
-      })),
+      apps: Object.entries(apps as Readonly<Record<string, AppConfig>>).map(
+        ([appID, app]) => ({
+          appID,
+          title: app.notificationFallback.title,
+          interruptionLevels: [
+            "passive",
+            "active",
+            ...(app.notificationCapabilities?.timeSensitive
+              ? ["time-sensitive"]
+              : []),
+            ...(app.notificationCapabilities?.criticalAlerts
+              ? ["critical"]
+              : []),
+          ],
+        }),
+      ),
     };
+  }
+
+  async cancel(request: Request): Promise<Response> {
+    const context = queueContext(this.env);
+    context.operation = "publish";
+    let completed: Completed;
+    try {
+      if (!runtimeConfigurationConsistent(this.env))
+        throw new HttpError(503, "misconfigured", "Service unavailable");
+      if (request.method !== "POST")
+        throw new HttpError(405, "invalid_request", "POST required");
+      const body = await readJsonObject(request, [
+        "appID",
+        "environment",
+        "recipientID",
+        "ids",
+        "replacement",
+      ]);
+      const appID = typeof body.appID === "string" ? body.appID : "";
+      if (body.environment !== this.env.APNS_ENVIRONMENT)
+        throw new HttpError(
+          409,
+          "environment_mismatch",
+          "Notification environment does not match",
+        );
+      if (
+        !getApp(appID) ||
+        typeof body.recipientID !== "string" ||
+        !/^[0-9a-f]{64}$/.test(body.recipientID)
+      )
+        throw new HttpError(404, "not_found", "Not found");
+      const senderSubject = request.headers.get("x-notification-actor") ?? "";
+      if (!/^[A-Za-z0-9._:@-]{1,200}$/.test(senderSubject))
+        throw new HttpError(
+          400,
+          "invalid_request",
+          "Verified sender subject required",
+        );
+      const cancellation = requireCancellation({
+        ...(body.ids === undefined ? {} : { ids: body.ids }),
+        ...(body.replacement === undefined
+          ? {}
+          : { replacement: body.replacement }),
+      });
+      const createdAt = requireEventCreatedAt(request);
+      const stub = this.env.CHANNELS.get(
+        this.env.CHANNELS.idFromString(body.recipientID),
+      );
+      const result = await stub.cancelNotifications({
+        appID,
+        senderSubject,
+        cancellation,
+        controlID: requireIdempotencyKey(request),
+        fingerprint: JSON.stringify([createdAt, cancellation]),
+      });
+      context.appID = appID;
+      completed = result.ok
+        ? ok({ accepted: true }, { outcome: "accepted", httpStatus: 200 })
+        : mutationFailure(result);
+    } catch (error) {
+      completed = handleError(error);
+    }
+    emitTelemetry(this.env, context, completed.details);
+    return withSecurityHeaders(completed.response, context.requestID);
   }
 
   async send(request: Request): Promise<Response> {
@@ -1115,6 +1287,7 @@ export class NotificationSender extends WorkerEntrypoint<Env> {
         "recipientID",
         "event",
         "data",
+        "options",
       ]);
       if (body.environment !== env.APNS_ENVIRONMENT) {
         throw new HttpError(
@@ -1144,13 +1317,18 @@ export class NotificationSender extends WorkerEntrypoint<Env> {
       context.appID = appID;
       const event = requireEventName(body.event);
       const { data, dataJSON } = requireEventData(body.data);
-      buildPayload(app, event, data);
+      const options = requireOptions(body.options, app);
       const idempotencyKey = requireIdempotencyKey(request);
+      buildPayload(app, event, data, options, {
+        notificationID: idempotencyKey,
+      });
       const clientCreatedAt = requireEventCreatedAt(request);
       const fingerprint = await requestFingerprint(
         event,
         dataJSON,
         clientCreatedAt,
+        undefined,
+        JSON.stringify(options),
       );
       let recipient: DurableObjectId;
       try {
@@ -1160,6 +1338,7 @@ export class NotificationSender extends WorkerEntrypoint<Env> {
       }
       const stub = env.CHANNELS.get(recipient);
       const result = await stub.publishInbox({
+        options,
         app,
         appID,
         event,

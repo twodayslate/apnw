@@ -415,9 +415,11 @@ describe("APNW HTTP API", () => {
           },
           sound: "default",
           "mutable-content": 1,
+          "interruption-level": "active",
         },
         apnw: {
           version: 1,
+          notificationID: expect.any(String),
           event: "check.response",
           data: {
             event_id: "event-123",

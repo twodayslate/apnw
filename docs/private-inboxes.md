@@ -90,9 +90,10 @@ Granting this binding grants sending authority for the configured APNW apps;
 the caller must enforce its own operator and app allowlists. Do not expose a
 public pass-through proxy or forward a browser-supplied actor header.
 
-`configuration()` returns `{environment, apps: [{appID, title}]}`. `send(request)`
+`configuration()` returns `{environment, apps: [{appID, title, interruptionLevels}]}`. `send(request)`
 requires a POST Request with a JSON body containing exactly `appID`,
-`environment`, `recipientID`, `event`, and `data`. Set `x-notification-actor` to
+`environment`, `recipientID`, `event`, and `data`, with optional validated
+`options`. Set `x-notification-actor` to
 the verified operator subject, `idempotency-key` to a lowercase UUIDv4, and
 `event-created-at` to the original RFC3339 creation time. Reuse both values and
 the exact body on retries. Existing payload, timestamp, rate, delivery, queue,
@@ -108,6 +109,11 @@ existing seven-day event retention. This audit field stays with the private
 Durable Object; it does not contain capabilities or an APNs token. Event data
 uses the existing event storage and must not contain sensitive notification
 copy. Operational logs retain their existing privacy boundary.
+
+Policy, notification options, scoped `cancel(request)`, and installation
+consumption use the [notification delivery contract](notification-delivery.md).
+Operator cancellation/replacement/coalescing is scoped to the verified subject;
+owner policy stays authenticated with the installation capability.
 
 ## Rollout
 

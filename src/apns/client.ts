@@ -17,7 +17,10 @@ export type ApnsReason =
   | "network_error"
   | "upstream_unknown"
   | "environment_mismatch"
-  | "circuit_open";
+  | "circuit_open"
+  | "expired"
+  | "policy_retired"
+  | "policy_deferred";
 
 export interface ApnsResult {
   accepted: boolean;
@@ -29,6 +32,7 @@ export interface ApnsResult {
   reason: ApnsReason;
   requestID?: string;
   latencyMs: number;
+  deferredUntil?: number;
 }
 
 export type Fetcher = (
@@ -43,6 +47,12 @@ export async function sendNotification(
   payload: ApnsPayload,
   idempotencyKey: string,
   fetcher: Fetcher = fetch,
+  transport?: {
+    expiresAt: number;
+    priority: 5 | 10;
+    collapseKey: string;
+    beforeSubmit?: () => { retire: boolean; due: number };
+  },
 ): Promise<ApnsResult> {
   const startedAt = Date.now();
   if (env.APNS_KEY_ENVIRONMENT !== env.APNS_ENVIRONMENT) {
@@ -60,7 +70,9 @@ export async function sendNotification(
     env.APNS_ENVIRONMENT === "production"
       ? "api.push.apple.com"
       : "api.sandbox.push.apple.com";
-  const collapseID = await collapseIdentifier(idempotencyKey);
+  const collapseID = await collapseIdentifier(
+    transport?.collapseKey ?? idempotencyKey,
+  );
   let response: Response;
   let errorBody: { reason?: string; timestamp?: number };
   for (let attempt = 0; ; attempt += 1) {
@@ -70,6 +82,32 @@ export async function sendNotification(
         env.APNS_KEY_ID,
         env.APNS_KEY_P8,
       );
+      const decision = transport?.beforeSubmit?.();
+      const now = Date.now();
+      const expiresAt = transport?.expiresAt ?? startedAt + 3600000;
+      if (
+        expiresAt <= now ||
+        decision?.retire ||
+        (decision && decision.due > now)
+      ) {
+        return {
+          accepted: false,
+          cleanup: "none",
+          configurationFailure: false,
+          retryable: false,
+          status: 0,
+          reason:
+            expiresAt <= now
+              ? "expired"
+              : decision?.retire
+                ? "policy_retired"
+                : "policy_deferred",
+          ...(expiresAt > now && !decision?.retire && decision
+            ? { deferredUntil: Math.min(expiresAt, decision.due) }
+            : {}),
+          latencyMs: now - startedAt,
+        };
+      }
       response = await fetcher(
         `https://${host}/3/device/${encodeURIComponent(deviceToken)}`,
         {
@@ -77,8 +115,12 @@ export async function sendNotification(
           headers: {
             authorization: `bearer ${providerToken}`,
             "apns-collapse-id": collapseID,
-            "apns-expiration": String(Math.floor(Date.now() / 1_000) + 3_600),
-            "apns-priority": "10",
+            "apns-expiration": String(
+              Math.floor(
+                (transport?.expiresAt ?? startedAt + 3_600_000) / 1_000,
+              ),
+            ),
+            "apns-priority": String(transport?.priority ?? 10),
             "apns-push-type": "alert",
             "apns-topic": app.bundleID,
             "content-type": "application/json",

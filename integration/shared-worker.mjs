@@ -22,9 +22,16 @@ await build({
     },
   }],
   stdin: { resolveDir: process.cwd(), contents: `
-    import handler, { ProvisioningObject } from "./src/index.ts";
-    export { ChannelObject, NotificationSender } from "./src/index.ts";
+    import handler, { ProvisioningObject, ChannelObject as BaseChannel } from "./src/index.ts";
+    export { NotificationSender } from "./src/index.ts";
     export default handler;
+    export class ChannelObject extends BaseChannel {
+      restart() { this.ctx.abort("test restart"); }
+      setClock(now) { Date.now = () => now; }
+      deliveryState() { return this.ctx.storage.sql.exec("SELECT status, next_due_at FROM event_deliveries ORDER BY idempotency_key").toArray(); }
+      failNextPublish() { this.ctx.storage.sql.exec("CREATE TRIGGER reject_delivery BEFORE INSERT ON event_deliveries BEGIN SELECT RAISE(ABORT, 'injected failure'); END"); }
+      allowPublish() { this.ctx.storage.sql.exec("DROP TRIGGER reject_delivery"); }
+    }
     export class TestProvisioningObject extends ProvisioningObject {
       policy(key) { return this.ctx.storage.sql.exec("SELECT fraud_status,assertion_counter FROM app_attest_keys WHERE key_id = ?",key).toArray()[0]; }
       markFraudError(key) { this.ctx.storage.sql.exec("UPDATE app_attest_keys SET fraud_status = 'error' WHERE key_id = ?",key); }
@@ -449,4 +456,49 @@ test("an unavailable binding returns 503 before APNW provisions a channel", asyn
     const response = await send(mf, "app-attest/challenge", { keyID: f.keyId, purpose: "provision_channel" });
     assert.equal(response.status, 503);
   }, { binding: null });
+});
+
+
+test("notification due times, cancellation, and replacement survive actual object restart", async () => {
+  await withWorkers(async (mf, f) => {
+    const ns = await mf.getDurableObjectNamespace("CHANNELS", "apnw");
+    const id = ns.idFromName("delivery-restart");
+    let stub = ns.get(id);
+    const now = Date.parse("2026-12-23T04:00:00Z");
+    await stub.setClock(now);
+    await stub.provision("admin");
+    await stub.registerDevice("installation", "12345678", "owner");
+    const policy = { enabled: true, categories: null, allowedInterruptionLevels: ["passive", "active"], quietHours: { start: "22:00", end: "08:00", timeZone: "America/New_York" }, quietHoursHandling: "defer", urgentExceptions: [] };
+    assert.equal((await stub.updateDeliveryPolicy("installation", "owner", 0, policy)).ok, true);
+    const app = { bundleID: appleAppId, notificationFallback: { title: "Update", body: "You have a new update." } };
+    const input = (eventID, revision) => ({ app, appID: appId, clientCreatedAt: now, event: "check.request", dataJSON: "{}", fingerprint: eventID, idempotencyKey: eventID, options: { expiresAt: "2026-12-24T04:00:00Z", replacement: { key: "request", revision } } });
+    const older = crypto.randomUUID(), newer = crypto.randomUUID(), live = crypto.randomUUID();
+    await stub.publish(input(older, 1));
+    assert.equal((await stub.deliverBatch(older, 0, app)).held, true);
+    assert.equal((await stub.deliveryState())[0].next_due_at, Date.parse("2026-12-23T13:00:00Z"));
+    // Inject failure between predecessor retirement and new recipient insertion.
+    // SQLite must roll back the retirement, head, and event together.
+    await stub.failNextPublish();
+    await assert.rejects(() => stub.publish(input(newer, 2)), /injected failure/);
+    assert.equal((await stub.deliveryState())[0].status, "pending");
+    await stub.allowPublish();
+    await stub.publish(input(newer, 2));
+    const control = { appID: appId, controlID: crypto.randomUUID(), fingerprint: "cancel-newer", cancellation: { ids: [newer] } };
+    await stub.cancelNotifications(control);
+    await stub.publish({ ...input(live, 0), options: { expiresAt: "2026-12-24T04:00:00Z" } });
+    assert.equal((await stub.deliverBatch(live, 0, app)).held, true);
+    await assert.rejects(() => stub.restart(), /test restart/);
+    stub = ns.get(id);
+    await stub.setClock(now + 10 * 3600000);
+    assert.equal((await stub.cancelNotifications(control)).ok, true);
+    await stub.publish(input(older, 1));
+    await stub.publish(input(newer, 2));
+    await stub.deliverBatch(older, 0, app);
+    await stub.deliverBatch(newer, 0, app);
+    assert.equal(f.pushRequests.length, 0);
+    await stub.deliverBatch(live, 0, app);
+    assert.equal(f.pushRequests.length, 1);
+    assert.equal(f.pushRequests[0].body.apnw.notificationID, live);
+    assert.deepEqual((await stub.deliveryState()).map(r => r.status).sort(), ["accepted", "permanent", "permanent"]);
+  });
 });
