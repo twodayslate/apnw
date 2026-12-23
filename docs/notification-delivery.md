@@ -189,7 +189,10 @@ must share that selected key; overlaps do not transitively merge unrelated
 groups. A member may be claimed by another leader before its own turn, so key
 order is a leader preference, not a global grouping guarantee. Once accepted
 or ambiguously submitted for an installation, the event cannot join a second
-summary through another key. Transient failures remain retryable.
+summary through another key. A timeout or network failure after starting an
+APNs request leaves every claimed member `unknown`; APNW does not retry those
+members because the missing response may conceal acceptance. Failures before
+starting a request and explicit retryable APNs rejections remain retryable.
 
 The existing single delivery row per event/installation owns all memberships:
 consumption, cancellation, replacement, expiry, and generation changes affect
@@ -228,6 +231,9 @@ summary locally. `summary.key` identifies the selected group for the renderer;
 it is additive version-1 metadata, and older summaries may omit it. APNW never
 formats domain text. A one-member digest uses its
 ordinary event/data envelope. Summary expiration is the earliest member expiry.
+If that deadline passes before submission, only expired members retire. Live
+members return to pending delivery and the recovery alarm wakes their batches
+for regrouping with their original individual expirations.
 
 `threadID` groups visually and preserves individual notifications. Logical
 replacement and latest coalescing are independent namespaces; they can compose

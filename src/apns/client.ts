@@ -24,6 +24,8 @@ export type ApnsReason =
 
 export interface ApnsResult {
   accepted: boolean;
+  // APNs may have accepted the request before its response was lost.
+  ambiguous?: boolean;
   cleanup: "none" | "suspect" | "unregistered";
   configurationFailure: boolean;
   invalidationTimestamp?: number;
@@ -76,6 +78,7 @@ export async function sendNotification(
   let response: Response;
   let errorBody: { reason?: string; timestamp?: number };
   for (let attempt = 0; ; attempt += 1) {
+    let requestStarted = false;
     try {
       const providerToken = await getProviderToken(
         env.APNS_TEAM_ID,
@@ -108,6 +111,9 @@ export async function sendNotification(
           latencyMs: now - startedAt,
         };
       }
+      const body = JSON.stringify(payload);
+      const signal = AbortSignal.timeout(10_000);
+      requestStarted = true;
       response = await fetcher(
         `https://${host}/3/device/${encodeURIComponent(deviceToken)}`,
         {
@@ -125,8 +131,8 @@ export async function sendNotification(
             "apns-topic": app.bundleID,
             "content-type": "application/json",
           },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(10_000),
+          body,
+          signal,
         },
       );
     } catch (error) {
@@ -134,9 +140,10 @@ export async function sendNotification(
         error instanceof DOMException && error.name === "TimeoutError";
       return {
         accepted: false,
+        ...(requestStarted ? { ambiguous: true } : {}),
         cleanup: "none",
         configurationFailure: false,
-        retryable: true,
+        retryable: !requestStarted,
         status: 0,
         reason: isTimeout ? "request_timeout" : "network_error",
         latencyMs: Date.now() - startedAt,

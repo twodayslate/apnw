@@ -1131,7 +1131,7 @@ export class ChannelObject extends DurableObject<Env> {
     | {
         delivery: DeliveryRow;
         payload: ReturnType<typeof buildPayload>;
-        members: string[];
+        members: { id: string; expiresAt: number }[];
         expiresAt: number;
         options: NotificationOptions;
         collapseKey: string;
@@ -1339,7 +1339,10 @@ export class ChannelObject extends DurableObject<Env> {
     return {
       delivery: row,
       payload,
-      members: references.map((r) => r.id),
+      members: references.map((ref) => ({
+        id: ref.id,
+        expiresAt: expirations.get(ref.id)!,
+      })),
       expiresAt,
       options,
       collapseKey,
@@ -1502,22 +1505,40 @@ export class ChannelObject extends DurableObject<Env> {
         const prepared = sendable[index];
         if (!result || !prepared) continue;
         const delivery = prepared.delivery;
-        for (const member of prepared.members) {
+        const completedAt = Date.now();
+        for (const { id: member, expiresAt } of prepared.members) {
+          // A local expiry means the summary was not submitted. Only its
+          // expired members retire; live members can be grouped again.
+          const restoreLiveMember =
+            result.reason === "expired" && expiresAt > completedAt;
           sql.exec(
             `UPDATE event_deliveries SET status = ?, updated_at = ?, next_due_at = ? WHERE idempotency_key = ? AND installation_id = ?`,
-            result.deferredUntil !== undefined
+            restoreLiveMember || result.deferredUntil !== undefined
               ? "pending"
               : result.accepted
                 ? "accepted"
-                : result.retryable
-                  ? "transient"
-                  : "permanent",
-            Date.now(),
+                : result.ambiguous
+                  ? "unknown"
+                  : result.retryable
+                    ? "transient"
+                    : "permanent",
+            completedAt,
             result.deferredUntil ?? 0,
             member,
             delivery.installation_id,
           );
           if (member !== eventID) {
+            if (restoreLiveMember)
+              sql.exec(
+                `UPDATE delivery_batches SET state = 'pending', next_attempt_at = 0, updated_at = ?
+                 WHERE idempotency_key = ? AND batch_id = (
+                   SELECT batch_id FROM event_deliveries WHERE idempotency_key = ? AND installation_id = ?
+                 )`,
+                completedAt,
+                member,
+                member,
+                delivery.installation_id,
+              );
             sql.exec(
               `UPDATE delivery_batches SET state = 'completed' WHERE idempotency_key = ? AND NOT EXISTS (
               SELECT 1 FROM event_deliveries d WHERE d.idempotency_key = delivery_batches.idempotency_key AND d.batch_id = delivery_batches.batch_id AND d.status IN ('pending', 'transient', 'attempting'))`,

@@ -406,6 +406,46 @@ describe("durable notification lifecycle", () => {
     expect(f.payloads).toHaveLength(3);
     expect(f.payloads.slice(1).flatMap((p) => p.apnw.summary?.events.map((ref) => ref.id) ?? [p.apnw.notificationID!]).sort()).toEqual([first, bridge, last].sort());
   });
+  it.each(["network error", "timeout"])(
+    "does not regroup ambiguously submitted members after a %s",
+    async (failure) => {
+      const f = await fixture(2);
+      const first = await f.publish({ coalesce: { key: "a", mode: "digest", windowSeconds: 60 } });
+      const bridge = await f.publish({ coalesce: { keys: ["a", "b"], mode: "digest", windowSeconds: 60 } });
+      const last = await f.publish({ coalesce: { key: "b", mode: "digest", windowSeconds: 60 } });
+      f.advance(61000);
+      f.fetcher.mockImplementationOnce(async (_input, init) => {
+        // The request reached APNs, but its response was lost.
+        f.payloads.push(JSON.parse(String(init?.body)));
+        throw failure === "timeout"
+          ? new DOMException("Response timed out", "TimeoutError")
+          : new TypeError("Response connection lost");
+      });
+      expect(await f.stub.deliverBatch(first, 0, app)).toMatchObject({
+        accepted: 1,
+        failed: 1,
+        retryable: false,
+      });
+      for (const id of [last, bridge, first]) await f.stub.deliverBatch(id, 0, app);
+      f.advance(3600001);
+      await runInDurableObject(f.stub, (instance) => instance.alarm?.());
+      for (const id of [bridge, first, last]) await f.stub.deliverBatch(id, 0, app);
+
+      expect(f.payloads).toHaveLength(4);
+      const references = f.payloads.flatMap((p) => p.apnw.summary?.events.map((ref) => ref.id) ?? [p.apnw.notificationID!]);
+      expect(references.sort()).toEqual([first, first, bridge, bridge, last, last].sort());
+      const statuses = await runInDurableObject(f.stub, (_instance, state) =>
+        state.storage.sql.exec<{ idempotency_key: string; installation_id: string; status: string }>(
+          "SELECT idempotency_key, installation_id, status FROM event_deliveries",
+        ).toArray(),
+      );
+      expect(statuses.filter((row) => row.idempotency_key === first).map((row) => row.status).sort()).toEqual(["accepted", "unknown"]);
+      for (const installation of f.installations)
+        expect(statuses.find((row) => row.idempotency_key === bridge && row.installation_id === installation)?.status).toBe(
+          statuses.find((row) => row.idempotency_key === first && row.installation_id === installation)?.status,
+        );
+    },
+  );
   it("prunes digest memberships with completed events and clears them on close", async () => {
     const f = await fixture();
     const options: NotificationOptions = { coalesce: { keys: ["record", "project"], mode: "digest", windowSeconds: 60 } };
@@ -652,6 +692,64 @@ describe("durable notification lifecycle", () => {
       held: false,
     });
     expect(f.fetcher).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { expiring: "leader", boundary: "initial authentication" },
+    { expiring: "peer", boundary: "initial authentication" },
+    { expiring: "leader", boundary: "authentication retry" },
+    { expiring: "peer", boundary: "authentication retry" },
+  ])("preserves live digest members when the $expiring expires during $boundary", async ({ expiring, boundary }) => {
+    const f = await fixture();
+    const options: NotificationOptions = { coalesce: { key: "record", mode: "digest", windowSeconds: 60 } };
+    const expiration = new Date(f.now() + 62000).toISOString();
+    const first = await f.publish({ ...options, ...(expiring === "leader" ? { expiresAt: expiration } : {}) });
+    const peer = await f.publish({ ...options, ...(expiring === "peer" ? { expiresAt: expiration } : {}) });
+    const expired = expiring === "leader" ? first : peer;
+    const live = expiring === "leader" ? peer : first;
+    f.advance(61000);
+    // A peer's queue message may still be in flight when the leader claims it.
+    await runInDurableObject(f.stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE delivery_batches SET state = 'enqueued', updated_at = ?, next_attempt_at = ? WHERE idempotency_key = ?",
+        f.now(),
+        f.now() + 3600000,
+        peer,
+      );
+    });
+    if (boundary === "initial authentication") {
+      const sign = crypto.subtle.sign.bind(crypto.subtle);
+      vi.spyOn(crypto.subtle, "sign").mockImplementationOnce(async (...args) => {
+        const signature = await sign(...args);
+        f.advance(2000);
+        return signature;
+      });
+    } else {
+      f.fetcher.mockImplementationOnce(async () => {
+        f.advance(2000);
+        return Response.json({ reason: "ExpiredProviderToken" }, { status: 403 });
+      });
+    }
+    await f.stub.deliverBatch(first, 0, app);
+    expect(f.fetcher).toHaveBeenCalledTimes(boundary === "initial authentication" ? 0 : 1);
+    const pending = await runInDurableObject(f.stub, async (_instance, state) => ({
+      deliveries: state.storage.sql.exec<{ idempotency_key: string; status: string }>("SELECT idempotency_key, status FROM event_deliveries").toArray(),
+      batches: state.storage.sql.exec<{ idempotency_key: string; state: string; next_attempt_at: number }>("SELECT idempotency_key, state, next_attempt_at FROM delivery_batches").toArray(),
+      alarm: await state.storage.getAlarm(),
+    }));
+    expect(pending.deliveries.find((row) => row.idempotency_key === expired)?.status).toBe("permanent");
+    expect(pending.deliveries.find((row) => row.idempotency_key === live)?.status).toBe("pending");
+    expect(pending.batches.find((row) => row.idempotency_key === live)).toMatchObject({ state: "pending", next_attempt_at: 0 });
+    expect(pending.alarm).toBeLessThanOrEqual(f.now() + 10000);
+    f.advance(10001);
+    await runInDurableObject(f.stub, (instance) => instance.alarm?.());
+    expect(await runInDurableObject(f.stub, (_instance, state) => state.storage.sql.exec<{ state: string }>(
+      "SELECT state FROM delivery_batches WHERE idempotency_key = ?", live,
+    ).one().state)).toBe("enqueued");
+    for (const id of [expired, live, first, peer]) await f.stub.deliverBatch(id, 0, app);
+    expect(f.payloads).toHaveLength(1);
+    expect(f.payloads[0]?.apnw).toMatchObject({ notificationID: live, data: { record: "opaque" } });
+    expect(f.payloads[0]?.apnw.summary).toBeUndefined();
   });
 
   it("does not extend default expiration on a transient retry", async () => {

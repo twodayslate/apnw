@@ -226,6 +226,53 @@ describe("APNs provider", () => {
     });
   });
 
+  it.each(["network error", "timeout"])(
+    "treats a %s after starting the request as an ambiguous submission",
+    async (failure) => {
+      const result = await sendNotification(
+        await makeEnv("development"),
+        app,
+        "00112233",
+        buildPayload(app, "changed", {}),
+        "event-ambiguous",
+        async () => {
+          throw failure === "timeout"
+            ? new DOMException("Response timed out", "TimeoutError")
+            : new TypeError("Response connection lost");
+        },
+      );
+
+      expect(result).toMatchObject({
+        accepted: false,
+        ambiguous: true,
+        retryable: false,
+        cleanup: "none",
+        reason: failure === "timeout" ? "request_timeout" : "network_error",
+      });
+    },
+  );
+
+  it("keeps failures before starting the request retryable", async () => {
+    const env = await makeEnv("development");
+    env.APNS_KEY_P8 = "invalid";
+    let requests = 0;
+    const result = await sendNotification(
+      env,
+      app,
+      "00112233",
+      buildPayload(app, "changed", {}),
+      "event-not-submitted",
+      async () => {
+        requests += 1;
+        return new Response(null, { status: 200 });
+      },
+    );
+
+    expect(requests).toBe(0);
+    expect(result).toMatchObject({ accepted: false, retryable: true });
+    expect(result.ambiguous).not.toBe(true);
+  });
+
   it("classifies cleanup without conflating topic errors", async () => {
     const now = Date.now();
     const unregistered = await sendNotification(
