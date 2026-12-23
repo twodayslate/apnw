@@ -239,7 +239,10 @@ for regrouping with their original individual expirations.
 replacement and latest coalescing are independent namespaces; they can compose
 with grouping and explicit supersession. Their APNs collapse identifier is a
 bounded hash scoped to the Channel Object and operator subject. Independent
-alerts use their own event identity. Digest submissions use the leader identity.
+alerts use their own event identity. Multi-member digest submissions use the
+leader's event identity even when members have replacement keys, so replacing
+one member cannot collapse an unrelated member's accepted summary. A one-member
+digest retains its ordinary replacement behavior.
 No key can replace, combine, or cancel work in another app/channel/inbox.
 Operator subjects also isolate their own inbox work.
 
@@ -304,6 +307,8 @@ retirement-history deadline. Each recovery turn queues at most 100 batches;
 each batch has at most 100 recipient rows and six concurrent submissions. The
 backlog drains in bounded turns after quiet hours and outages. Queue messages
 for held work are acknowledged; the persisted due time owns its next wakeup.
+Late producer enqueue acknowledgments cannot overwrite schedules established
+by delivery, policy edits, or regrouping, even when that work is already due.
 There is no dependence on an in-memory timer or extension execution.
 
 Event, control, and retirement history lasts seven days; clients must stop

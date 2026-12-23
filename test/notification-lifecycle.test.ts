@@ -305,6 +305,31 @@ describe("durable notification lifecycle", () => {
       f.headers[3]?.get("apns-collapse-id"),
     );
   });
+  it("keeps digest collapse identities separate from individual replacement keys", async () => {
+    const f = await fixture();
+    const coalesce: NotificationOptions["coalesce"] = {
+      keys: ["record", "project"], mode: "digest", windowSeconds: 60,
+    };
+    const first = await f.publish({ coalesce, replacement: { key: "a", revision: 1 } });
+    const peer = await f.publish({ coalesce, replacement: { key: "b", revision: 1 } });
+    f.advance(61000);
+    await f.stub.deliverBatch(first, 0, app);
+    await f.stub.deliverBatch(peer, 0, app);
+    expect(f.payloads[0]?.apnw.summary?.events.map((ref) => ref.id).sort()).toEqual([first, peer].sort());
+
+    for (const [key, revision] of [["a", 2], ["a", 3], ["b", 2]] as const) {
+      const id = await f.publish({ coalesce, replacement: { key, revision } });
+      f.advance(61000);
+      await f.stub.deliverBatch(id, 0, app);
+    }
+    expect(f.payloads).toHaveLength(4);
+    expect(f.payloads.slice(1).every((payload) => payload.apnw.summary === undefined)).toBe(true);
+    const collapseIDs = f.headers.map((headers) => headers.get("apns-collapse-id"));
+    expect(collapseIDs[0]).not.toBe(collapseIDs[1]);
+    expect(collapseIDs[0]).not.toBe(collapseIDs[3]);
+    expect(collapseIDs[1]).toBe(collapseIDs[2]);
+    expect(collapseIDs[1]).not.toBe(collapseIDs[3]);
+  });
   it("prefers the leader's first eligible key and delivers overlapping members once", async () => {
     const f = await fixture();
     const first = await f.publish({ coalesce: { keys: ["record:1", "project:42"], mode: "digest", windowSeconds: 60 } });
@@ -663,6 +688,54 @@ describe("durable notification lifecycle", () => {
     await f.stub.deliverBatch(id, 0, app);
     expect(f.fetcher).toHaveBeenCalledOnce();
   });
+  it.each([
+    { hold: "coalescing", acknowledgmentDelay: 1000 },
+    { hold: "quiet hours", acknowledgmentDelay: 61000 },
+  ])("preserves queued $hold release times after a late producer acknowledgment", async ({ hold, acknowledgmentDelay }) => {
+    const f = await fixture(21);
+    if (hold === "quiet hours")
+      for (let i = 0; i < f.installations.length; i++)
+        await f.setPolicy({ quietHours: { start: "04:00", end: "04:01", timeZone: "UTC" } }, i);
+    const releaseAt = f.now() + 60000;
+    const id = await f.publish(hold === "coalescing" ? {
+      coalesce: { key: "record", mode: "digest", windowSeconds: 60 },
+    } : {});
+    // Model a consumer completing before the producer's enqueue RPC arrives.
+    expect(await f.stub.deliverBatch(id, 0, app)).toMatchObject({ held: true });
+    expect(f.fetcher).not.toHaveBeenCalled();
+    f.advance(acknowledgmentDelay);
+    await f.stub.markEnqueued(id, [0]);
+    const held = await runInDurableObject(f.stub, (_instance, state) => state.storage.sql.exec<{
+      state: string; next_attempt_at: number;
+    }>("SELECT state, next_attempt_at FROM delivery_batches").one());
+    expect(held).toEqual({ state: "pending", next_attempt_at: releaseAt });
+    if (f.now() < releaseAt) f.advance(releaseAt - f.now() + 1);
+    await runInDurableObject(f.stub, (instance) => instance.alarm?.());
+    expect(await runInDurableObject(f.stub, (_instance, state) => state.storage.sql.exec<{ state: string }>(
+      "SELECT state FROM delivery_batches",
+    ).one().state)).toBe("enqueued");
+    await f.stub.deliverBatch(id, 0, app);
+    expect(f.payloads).toHaveLength(21);
+  });
+  it("preserves immediate policy wakeups after a late producer acknowledgment", async () => {
+    const f = await fixture();
+    await f.setPolicy({ quietHours: overnight });
+    const id = await f.publish({ expiresAt: fixtureExpiry });
+    await f.stub.deliverBatch(id, 0, app);
+    f.advance(1000);
+    await f.setPolicy({});
+    await f.stub.markEnqueued(id, [0]);
+    expect(await runInDurableObject(f.stub, (_instance, state) => state.storage.sql.exec<{ state: string }>(
+      "SELECT state FROM delivery_batches",
+    ).one().state)).toBe("pending");
+    f.advance(10001);
+    await runInDurableObject(f.stub, (instance) => instance.alarm?.());
+    expect(await runInDurableObject(f.stub, (_instance, state) => state.storage.sql.exec<{ state: string }>(
+      "SELECT state FROM delivery_batches",
+    ).one().state)).toBe("enqueued");
+    await f.stub.deliverBatch(id, 0, app);
+    expect(f.fetcher).toHaveBeenCalledOnce();
+  });
   it("rechecks quiet-hour and expiry boundaries on provider authentication retry", async () => {
     const f = await fixture();
     await f.setPolicy({
@@ -732,6 +805,7 @@ describe("durable notification lifecycle", () => {
     }
     await f.stub.deliverBatch(first, 0, app);
     expect(f.fetcher).toHaveBeenCalledTimes(boundary === "initial authentication" ? 0 : 1);
+    await f.stub.markEnqueued(live, [0]);
     const pending = await runInDurableObject(f.stub, async (_instance, state) => ({
       deliveries: state.storage.sql.exec<{ idempotency_key: string; status: string }>("SELECT idempotency_key, status FROM event_deliveries").toArray(),
       batches: state.storage.sql.exec<{ idempotency_key: string; state: string; next_attempt_at: number }>("SELECT idempotency_key, state, next_attempt_at FROM delivery_batches").toArray(),
@@ -739,7 +813,7 @@ describe("durable notification lifecycle", () => {
     }));
     expect(pending.deliveries.find((row) => row.idempotency_key === expired)?.status).toBe("permanent");
     expect(pending.deliveries.find((row) => row.idempotency_key === live)?.status).toBe("pending");
-    expect(pending.batches.find((row) => row.idempotency_key === live)).toMatchObject({ state: "pending", next_attempt_at: 0 });
+    expect(pending.batches.find((row) => row.idempotency_key === live)).toMatchObject({ state: "pending", next_attempt_at: f.now() });
     expect(pending.alarm).toBeLessThanOrEqual(f.now() + 10000);
     f.advance(10001);
     await runInDurableObject(f.stub, (instance) => instance.alarm?.());

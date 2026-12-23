@@ -606,7 +606,8 @@ export class ChannelObject extends DurableObject<Env> {
         // Wake every affected batch after a zone/schedule edit, including edits
         // that make an earlier held time obsolete. Retired rows stay terminal.
         this.ctx.storage.sql.exec(
-          `UPDATE delivery_batches SET state = 'pending', next_attempt_at = 0 WHERE state <> 'completed' AND idempotency_key IN (SELECT idempotency_key FROM event_deliveries WHERE installation_id = ?)`,
+          `UPDATE delivery_batches SET state = 'pending', next_attempt_at = ? WHERE state <> 'completed' AND idempotency_key IN (SELECT idempotency_key FROM event_deliveries WHERE installation_id = ?)`,
+          Date.now(),
           installationID,
         );
         this.ctx.waitUntil(this.scheduleDeliveryRecoveryAlarm());
@@ -843,11 +844,14 @@ export class ChannelObject extends DurableObject<Env> {
 
   markEnqueued(eventID: string, batchIDs: number[]): void {
     if (!this.prepareExistingSchema()) return;
+    // Zero is reserved for batches that delivery/policy reconciliation has
+    // not scheduled yet. A late producer acknowledgment must not replace a
+    // persisted schedule, including one that is already due.
     for (const batchID of batchIDs) {
       this.ctx.storage.sql.exec(
         `UPDATE delivery_batches SET state = 'enqueued', updated_at = ?
          WHERE idempotency_key = ? AND batch_id = ?
-           AND state IN ('pending', 'enqueued')`,
+           AND state IN ('pending', 'enqueued') AND next_attempt_at = 0`,
         Date.now(),
         eventID,
         batchID,
@@ -1327,14 +1331,18 @@ export class ChannelObject extends DurableObject<Env> {
         ref.id,
         installationID,
       );
+    // A summary must not inherit one member's replacement identity: replacing
+    // that member later would also collapse the other accepted members.
     const collapseKey = JSON.stringify([
       this.ctx.id.toString(),
       row.sender_subject ?? "",
-      options.replacement
-        ? `replace:${options.replacement.key}`
-        : options.coalesce?.mode === "latest"
-          ? `latest:${options.coalesce.key}`
-          : eventID,
+      references.length > 1
+        ? eventID
+        : options.replacement
+          ? `replace:${options.replacement.key}`
+          : options.coalesce?.mode === "latest"
+            ? `latest:${options.coalesce.key}`
+            : eventID,
     ]);
     return {
       delivery: row,
@@ -1530,10 +1538,11 @@ export class ChannelObject extends DurableObject<Env> {
           if (member !== eventID) {
             if (restoreLiveMember)
               sql.exec(
-                `UPDATE delivery_batches SET state = 'pending', next_attempt_at = 0, updated_at = ?
+                `UPDATE delivery_batches SET state = 'pending', next_attempt_at = ?, updated_at = ?
                  WHERE idempotency_key = ? AND batch_id = (
                    SELECT batch_id FROM event_deliveries WHERE idempotency_key = ? AND installation_id = ?
                  )`,
+                completedAt,
                 completedAt,
                 member,
                 member,
@@ -1582,7 +1591,7 @@ export class ChannelObject extends DurableObject<Env> {
        next_attempt_at = ?, updated_at = ? WHERE idempotency_key = ? AND batch_id = ?`,
       retryable ? "enqueued" : held ? "pending" : "completed",
       retryable ? 1 : 0,
-      pendingDue ?? 0,
+      pendingDue === null ? 0 : Math.max(Date.now(), pendingDue),
       Date.now(),
       eventID,
       batchID,
